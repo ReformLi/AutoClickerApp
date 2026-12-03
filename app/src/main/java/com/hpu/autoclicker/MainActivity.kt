@@ -99,7 +99,7 @@ class MainActivity : AppCompatActivity() {
                 refreshPermissionAndServiceState()
                 syncVoiceServiceIfNeeded()
             } else {
-                toast("未授权录音，语音唤醒无法开启")
+                toast("未授权麦克风，语音唤醒无法开启")
             }
         }
 
@@ -337,7 +337,7 @@ class MainActivity : AppCompatActivity() {
         val desired = currentMode() == AppMode.QUICK_CLICK &&
             QuickClickStore.isVoiceEnabled(this) &&
             hasRecordAudioPermission() &&
-            (QuickClickService.instance?.currentVoiceButtonCount() ?: 0) > 0
+            (QuickClickService.instance?.voiceShouldBeListening() == true)
         val running = isFloatingServiceRunning(VoiceWakeService::class.java)
         when {
             desired && !running -> {

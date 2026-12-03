@@ -255,7 +255,8 @@ object QuickClickStore {
     private const val KEY_SCRIPTS_BACKUP = "scripts_unreadable_backup"
     private const val KEY_DEBOUNCE = "debounce"               // 防抖间隔 ms
     private const val KEY_WINDOW_ALPHA = "window_alpha"       // 悬浮窗不透明度 [0.2, 1]
-    private const val KEY_VOICE_HITS = "voice_hit_counts"     // 语音基础词命中次数 JSON 对象
+    private const val KEY_VOICE_HITS_LEGACY = "voice_hit_counts"   // 旧版命中计数，已废弃
+    private const val KEY_VOICE_CREATES = "voice_create_counts"   // 语音基础词创建次数 JSON 对象
     private const val KEY_VOICE_ENABLED = "voice_enabled"     // 语音唤醒总开关（默认关）
     private const val TAG = "QuickClick"
 
@@ -436,11 +437,11 @@ object QuickClickStore {
         prefs(context).edit().putBoolean(KEY_VOICE_ENABLED, enabled).apply()
     }
 
-    // ==================== 语音命中次数（候选列表排序用） ====================
+    // ==================== 语音命令词创建次数（候选列表排序用） ====================
 
-    /** 读取「基础词 → 累计命中次数」，格式为 JSON 对象；解析失败按空表处理，不改动原数据 */
-    fun loadVoiceHitCounts(context: Context): Map<String, Int> {
-        val raw = prefs(context).getString(KEY_VOICE_HITS, null) ?: return emptyMap()
+    /** 读取「基础词 → 成功创建语音按钮的次数」，格式为 JSON 对象；解析失败按空表处理，不改动原数据 */
+    fun loadVoiceCreateCounts(context: Context): Map<String, Int> {
+        val raw = prefs(context).getString(KEY_VOICE_CREATES, null) ?: return emptyMap()
         return try {
             val obj = JSONObject(raw)
             val map = HashMap<String, Int>()
@@ -449,18 +450,22 @@ object QuickClickStore {
             }
             map
         } catch (e: Exception) {
-            DebugLog.d(TAG, "语音命中计数解析失败，按空表处理：${e.message}")
+            DebugLog.d(TAG, "语音创建计数解析失败，按空表处理：${e.message}")
             emptyMap()
         }
     }
 
-    /** 某基础词命中一次，计数 +1。计数不随脚本切换清零 */
-    fun recordVoiceHit(context: Context, word: String) {
+    /** 成功创建一个使用该基础词的语音按钮后，计数 +1；计数不随脚本切换清零 */
+    fun recordVoiceCreate(context: Context, word: String) {
         if (!VoiceKeywordPool.isWord(word)) return
-        val counts = loadVoiceHitCounts(context).toMutableMap()
+        val counts = loadVoiceCreateCounts(context).toMutableMap()
         counts[word] = (counts[word] ?: 0) + 1
         val obj = JSONObject()
         for ((k, v) in counts) obj.put(k, v)
-        prefs(context).edit().putString(KEY_VOICE_HITS, obj.toString()).apply()
+        // 旧版命中计数已无意义，顺手清理
+        prefs(context).edit()
+            .putString(KEY_VOICE_CREATES, obj.toString())
+            .remove(KEY_VOICE_HITS_LEGACY)
+            .apply()
     }
 }

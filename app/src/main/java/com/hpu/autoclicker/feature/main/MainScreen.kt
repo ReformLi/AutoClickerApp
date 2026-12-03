@@ -138,7 +138,7 @@ fun MainScreen(
                 )
                 StatusDivider()
                 StatusRow(
-                    title = "录音权限",
+                    title = "麦克风权限",
                     ok = state.hasRecordAudioPermission,
                     okText = "已授权",
                     badText = "未授权",

@@ -1013,12 +1013,16 @@ class FloatingWindowService : Service() {
             params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             windowManager.updateViewLayout(point.view, params)
         }
+        // 点位如果被主控制窗口盖住，同样会让注入手势落回悬浮窗，先让主窗口临时穿透
+        val blockedPanel = isInsideMainPanel(x, y)
+        if (blockedPanel) setMainPanelPassThrough(true)
 
         // 40ms ≈ 两帧多：足够 NOT_TOUCHABLE 在输入分发器生效（录点器同场景实测 24ms 可靠）。
         // 原来前后各 80ms 是保守值，叠加在用户设定的点击间隔上会明显拖慢连点节奏
         runHandler.postDelayed({
             if (!isRunning) {
                 setHighlight(point.view, false)
+                if (blockedPanel) setMainPanelPassThrough(false)
                 onFinished()
                 return@postDelayed
             }
@@ -1030,9 +1034,38 @@ class FloatingWindowService : Service() {
 
             runHandler.postDelayed({
                 setHighlight(point.view, false)
+                if (blockedPanel) setMainPanelPassThrough(false)
                 onFinished()
             }, clickDuration + 40)
         }, 40)
+    }
+
+    /** 目标点是否落在主控制窗口内（窗口尺寸按实际布局计算） */
+    private fun isInsideMainPanel(x: Float, y: Float): Boolean {
+        if (!rootView.isAttachedToWindow) return false
+        val loc = IntArray(2)
+        rootView.getLocationOnScreen(loc)
+        val w = rootView.width
+        val h = rootView.height
+        if (w <= 0 || h <= 0) return false
+        return x >= loc[0] && x <= loc[0] + w && y >= loc[1] && y <= loc[1] + h
+    }
+
+    /** 注入手势落点压住主控制窗口时临时让主窗口不可触摸，结束再恢复 */
+    private fun setMainPanelPassThrough(block: Boolean) {
+        if (!rootView.isAttachedToWindow) return
+        val newFlags = if (block) {
+            layoutParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            layoutParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        if (newFlags == layoutParams.flags) return
+        layoutParams.flags = newFlags
+        try {
+            windowManager.updateViewLayout(rootView, layoutParams)
+        } catch (e: Exception) {
+            android.util.Log.e("ClickService", "切换主窗口触摸状态失败", e)
+        }
     }
 
     /**
@@ -1213,6 +1246,10 @@ class FloatingWindowService : Service() {
                             setHighlight(startView, true)
                             setHighlight(endView, true)
                             setHighlight(pipeMap[point.pairId]?.first, true)
+                            // 起点/终点任一压住主控制窗口时，先让它临时穿透
+                            val blockedPanel = isInsideMainPanel(startCx, startCy) ||
+                                isInsideMainPanel(endCx, endCy)
+                            if (blockedPanel) setMainPanelPassThrough(true)
 
                             runHandler.postDelayed({
                                 // 调用优化后的 performSwipe
@@ -1225,6 +1262,7 @@ class FloatingWindowService : Service() {
                                     setHighlight(startView, false)
                                     setHighlight(endView, false)
                                     setHighlight(pipeMap[point.pairId]?.first, false)
+                                    if (blockedPanel) setMainPanelPassThrough(false)
                                 }, maxOf(point.touchDuration, 200))   // 等待手势完成
 
                                 remaining--
@@ -1253,6 +1291,9 @@ class FloatingWindowService : Service() {
                             params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                             windowManager.updateViewLayout(point.view, params)
                         }
+                        // 落点被主控制窗口遮挡时，先让它临时穿透
+                        val blockedPanel = isInsideMainPanel(targetX, targetY)
+                        if (blockedPanel) setMainPanelPassThrough(true)
                         runHandler.postDelayed({
                             // 两次点击放进同一个 GestureDescription：
                             // 分两次 dispatch 会被系统当成两个独立手势，第二次常被丢弃，只剩单击效果
@@ -1264,6 +1305,7 @@ class FloatingWindowService : Service() {
                             remaining--
                             runHandler.postDelayed({
                                 setHighlight(point.view, false)
+                                if (blockedPanel) setMainPanelPassThrough(false)
                                 doDouble()
                             }, point.touchDuration + 50)
                         }, 80)
@@ -1304,6 +1346,8 @@ class FloatingWindowService : Service() {
         isRunning = false
         syncLayoutMode()   // 恢复完整展开栏后重新判断横排 / 竖排
         runHandler.removeCallbacksAndMessages(null)
+        // 停止时兜底恢复主窗口可触摸（防止注入过程中停止导致一直穿透）
+        setMainPanelPassThrough(false)
 
         // 恢复主悬浮窗
 //        rootView.visibility = View.VISIBLE

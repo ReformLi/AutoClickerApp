@@ -27,14 +27,6 @@ object VoiceKeywordPool {
 
     fun isWord(word: String): Boolean = word in words
 
-    /**
-     * 容易误触发的高频日常用语：选中时 UI 提示建议更换（不阻断）。
-     * 词池里目前命中该集合的是「确认」「下一步」「关闭」。
-     */
-    val highRiskWords: Set<String> = setOf(
-        "确认", "好的", "好", "下一步", "开始", "停止", "打开", "关闭", "是", "不是", "嗯", "对",
-    )
-
     /** 编号 → 角标字符（非法编号返回空串） */
     fun badge(index: Int): String = badges.getOrElse(index - 1) { "" }
 
@@ -60,8 +52,8 @@ object VoiceKeywordPool {
 
     /**
      * 自动分配编号：同基础词已用编号的最大号 + 1。
-     * 若最大号 + 1 已超出 3（例如删除中间编号留下空档），退回到最小空闲编号，
-     * 避免「还有空位但无法新建」；正常顺序增删时始终是最大号 + 1。
+     * 删除中间编号留下空档（如 {1,3}）时，最大号 + 1 会超出 3，此时回落到最小空闲编号；
+     * 即删除后旧号可复用，保证「还有空位就能新建」。
      *
      * @param usedByOthers 其他按钮在该基础词上已占用的编号
      */

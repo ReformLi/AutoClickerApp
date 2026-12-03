@@ -49,9 +49,6 @@ class VoiceAudioCapture {
     @Volatile
     private var alive = false
 
-    @Volatile
-    private var latestRms = 0f
-
     var listener: Listener? = null
 
     /** 环形缓冲当前写入位置（推理线程据此增量取样本） */
@@ -70,9 +67,6 @@ class VoiceAudioCapture {
         for (i in 0 until n) chunk[i] = ringBuffer[(startPos + i) % RING_SIZE]
         return chunk
     }
-
-    /** 最近一小段音频的 RMS（推理线程做静音门限用） */
-    val rms: Float get() = latestRms
 
     /** 采集线程存活且正在录音 */
     val isAlive: Boolean get() = alive
@@ -94,19 +88,6 @@ class VoiceAudioCapture {
         }
         captureThread = null
         releaseRecorder()
-    }
-
-    /**
-     * 从环形缓冲读取「写入位置之前 samplesNeeded 个样本」（最新的音频）。
-     * 倒着定位、正向拷贝，无需加锁。
-     */
-    fun readLatest(pos: Int, samplesNeeded: Int): ShortArray {
-        val chunk = ShortArray(samplesNeeded)
-        for (i in 0 until samplesNeeded) {
-            val idx = (pos - samplesNeeded + i + RING_SIZE) % RING_SIZE
-            chunk[i] = ringBuffer[idx]
-        }
-        return chunk
     }
 
     private fun releaseRecorder() {
@@ -192,7 +173,6 @@ class VoiceAudioCapture {
                 }
 
                 val rms = rmsOf(readChunk, read)
-                latestRms = rms
                 if (rms > maxRmsSinceStart) maxRmsSinceStart = rms
 
                 // 开录一段时间仍是近静音：部分机型的静默占用表现，同样只记日志

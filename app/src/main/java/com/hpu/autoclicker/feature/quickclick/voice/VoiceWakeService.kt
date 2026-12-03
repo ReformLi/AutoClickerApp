@@ -271,8 +271,9 @@ class VoiceWakeService : Service() {
      */
     private fun passBusinessGuard(word: String, now: Long): Boolean {
         if (now < (blockedUntil[word] ?: 0L)) return false
-        if (now - (keywordLastHitAt[word] ?: 0L) < KEYWORD_COOLDOWN_MS) return false
 
+        // 爆发封锁：按引擎实际命中频率统计（含被冷却拦截的重复命中），
+        // 3 秒内同一词命中 3 次即封锁 5 秒，用于压住引擎侧短时高频误报。
         val times = burstTimes.getOrPut(word) { ArrayDeque() }
         while (times.isNotEmpty() && now - times.first() > BURST_WINDOW_MS) times.removeFirst()
         times.addLast(now)
@@ -282,6 +283,9 @@ class VoiceWakeService : Service() {
             DebugLog.i(TAG, "同一命令词短时命中过多，封锁 ${BURST_BLOCK_MS / 1000}s")
             return false
         }
+
+        // 业务冷却：同一词 2 秒内不重复触发
+        if (now - (keywordLastHitAt[word] ?: 0L) < KEYWORD_COOLDOWN_MS) return false
         keywordLastHitAt[word] = now
         return true
     }

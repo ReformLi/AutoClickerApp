@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.HorizontalDivider
@@ -91,6 +92,8 @@ class QuickConfigFormState {
     var randomOffsetRadiusText by mutableStateOf("5")      // 偏移半径 px
 
     // ===== 语音唤醒（可选）=====
+    /** 单按钮语音开关：开启后用语音命令词作为按钮名称 */
+    var voiceSwitchOn by mutableStateOf(false)
     var voiceWord by mutableStateOf("")                    // 已选基础词（10 词池之一，空 = 未配置）
     var voiceIndex by mutableStateOf(0)                    // 编号 1~3（自动分配），0 = 未配置
     var showVoiceCandidates by mutableStateOf(false)       // 候选列表是否展开
@@ -130,12 +133,12 @@ class QuickConfigFormState {
         (swipeDistanceText.toIntOrNull() ?: 0) > maxDistance
 }
 
-/** 候选词快照：基础词 + 其他按钮已占用的语音按钮数 + 模型是否支持 + 历史命中次数 */
+/** 候选词快照：基础词 + 其他按钮已占用的语音按钮数 + 模型是否支持 + 历史创建次数（仅排序用） */
 data class VoiceCandidateUi(
     val word: String,
     val usedCount: Int,
     val supported: Boolean,
-    val hitCount: Int,
+    val createCount: Int,
 )
 
 /**
@@ -156,17 +159,55 @@ fun QuickConfigDialogContent(
     voiceEnabled: Boolean = true,
     voiceCandidates: List<VoiceCandidateUi> = emptyList(),
     onPickVoice: (String) -> Unit = {},
-    onClearVoice: () -> Unit = {},
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
-        AppFieldLabel(text = "按钮名称（可选）")
-        AppTextField(
-            value = state.name,
-            onValueChange = { state.name = nameFilter(it) },
-            modifier = Modifier.padding(top = Dimens.fieldGap),
-            hint = "默认为“按钮N”",
-            inputFilter = QuickNameInputFilter,
-        )
+        // 按钮名称可选；右侧语音开关开启后用语音命令词作为按钮名称
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AppFieldLabel(
+                // 选中语音命令词后，名称由命令词充当
+                text = if (state.voiceWord.isNotEmpty()) "按钮名称（语音）" else "按钮名称",
+                modifier = Modifier.weight(1f),
+            )
+            Switch(
+                checked = state.voiceSwitchOn,
+                onCheckedChange = { on ->
+                    state.voiceSwitchOn = on
+                    state.showVoiceCandidates = false
+                    if (!on) {
+                        state.voiceWord = ""
+                        state.voiceIndex = 0
+                    }
+                },
+                // 语音唤醒总开关关闭时置灰不可点击
+                enabled = voiceEnabled,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                    checkedTrackColor = MaterialTheme.colorScheme.primary,
+                    uncheckedThumbColor = MaterialTheme.colorScheme.outline,
+                    uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    uncheckedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                ),
+            )
+        }
+        if (state.voiceSwitchOn) {
+            // 名称输入框替换为语音命令词选择区；选中词即作为按钮名称
+            VoiceKeywordSection(
+                state = state,
+                candidates = voiceCandidates,
+                onPickVoice = onPickVoice,
+            )
+        } else {
+            AppTextField(
+                value = state.name,
+                onValueChange = { state.name = nameFilter(it) },
+                modifier = Modifier.padding(top = Dimens.fieldGap),
+                hint = "默认为“按钮N”",
+                inputFilter = QuickNameInputFilter,
+            )
+        }
 
         // 识别方式：分段单选，与主页「连点器 / 代点器」同款控件
         AppFieldLabel(text = "识别方式", modifier = Modifier.padding(top = Dimens.space16))
@@ -215,15 +256,6 @@ fun QuickConfigDialogContent(
             maxSwipeDistance = QuickClickConfig.maxSwipeDistance(screenWidth, screenHeight),
         )
 
-        // 语音唤醒（可选）：仅在总开关开启时展示，从固定 10 词池选择基础词
-        if (voiceEnabled) {
-            VoiceKeywordSection(
-                state = state,
-                candidates = voiceCandidates,
-                onPickVoice = onPickVoice,
-                onClearVoice = onClearVoice,
-            )
-        }
     }
 }
 
@@ -238,11 +270,9 @@ private fun VoiceKeywordSection(
     state: QuickConfigFormState,
     candidates: List<VoiceCandidateUi>,
     onPickVoice: (String) -> Unit,
-    onClearVoice: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
     val selected = state.voiceWord
-    val risky = selected.isNotEmpty() && selected in VoiceKeywordPool.highRiskWords
 
     AppCard(
         modifier = Modifier
@@ -250,75 +280,74 @@ private fun VoiceKeywordSection(
             .padding(top = Dimens.blockGap),
         border = BorderStroke(Dimens.strokeThin, scheme.outlineVariant),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            AppFieldLabel(text = "语音命令词（可选）")
-            Spacer(Modifier.weight(1f))
-            if (selected.isNotEmpty()) {
-                AppBadge(
-                    text = "$selected ${VoiceKeywordPool.badge(state.voiceIndex)}".trim(),
-                    tone = AppBadgeTone.Success,
-                )
-            } else {
-                AppBadge(text = "未配置", tone = AppBadgeTone.Neutral)
-            }
-        }
-        AppButton(
-            text = if (state.showVoiceCandidates) "收起候选词" else "选择命令词",
-            onClick = { state.showVoiceCandidates = !state.showVoiceCandidates },
-            variant = AppButtonVariant.Outlined,
+        // 单选下拉：未选显示占位文案，已选显示命令词；点击展开候选菜单
+        val expanded = state.showVoiceCandidates
+        val missing = selected.isEmpty()
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = Dimens.fieldGap),
-        )
-        if (state.showVoiceCandidates) {
-            // 按全局命中次数降序；次数相同按 10 词池原顺序（不做搜索框）
+                // 与输入框同高，避免误点「创建」时没注意到未选
+                .heightIn(min = Dimens.fieldHeight)
+                .clip(MaterialTheme.shapes.small)
+                .border(
+                    Dimens.strokeThin,
+                    when {
+                        missing -> scheme.error
+                        expanded -> scheme.primary
+                        else -> scheme.outlineVariant
+                    },
+                    MaterialTheme.shapes.small,
+                )
+                .clickable { state.showVoiceCandidates = !expanded }
+                .padding(horizontal = Dimens.space12, vertical = Dimens.space8),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (missing) "点击选择语音命令词" else selected,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (missing) scheme.error else scheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = if (expanded) "▴" else "▾",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (missing) scheme.error else scheme.onSurfaceVariant,
+            )
+        }
+        if (expanded) {
+            // 按历史创建次数降序；次数相同按 10 词池原顺序（不做搜索框，不显示次数）
             val sorted = candidates.sortedWith(
-                compareByDescending<VoiceCandidateUi> { it.hitCount }
+                compareByDescending<VoiceCandidateUi> { it.createCount }
                     .thenBy { VoiceKeywordPool.words.indexOf(it.word) }
             )
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = Dimens.fieldGap),
+                    .padding(top = Dimens.space4)
+                    .clip(MaterialTheme.shapes.small)
+                    .border(Dimens.strokeThin, scheme.outlineVariant, MaterialTheme.shapes.small),
             ) {
                 sorted.forEach { item ->
                     VoiceCandidateRow(
                         item = item,
                         selected = item.word == selected,
                         selectedIndex = if (item.word == selected) state.voiceIndex else 0,
-                        onClick = { onPickVoice(item.word) },
+                        onClick = {
+                            onPickVoice(item.word)
+                            state.showVoiceCandidates = false
+                        },
                     )
                 }
             }
         }
-        if (selected.isNotEmpty()) {
-            AppButton(
-                text = "清除语音命令词",
-                onClick = {
-                    onClearVoice()
-                    state.showVoiceCandidates = false
-                },
-                variant = AppButtonVariant.Text,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = Dimens.space4),
-            )
-        }
-        if (risky) {
-            AppCaption(
-                text = "「$selected」属于高频日常用语，容易误触发，建议更换",
-                color = scheme.error,
-                modifier = Modifier.padding(top = Dimens.space4),
-            )
-        }
         AppCaption(
-            text = "同一基础词最多 ${VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD} 个语音按钮，编号由系统自动分配；模型暂不支持的基础词会置灰",
+            text = "同一基础词最多 ${VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD} 个语音按钮，编号由系统自动分配；关闭上方语音开关可取消",
             modifier = Modifier.padding(top = Dimens.fieldGap),
         )
     }
 }
 
-/** 候选词单行：基础词 + 占用 / 模型支持 / 命中次数提示；不可用时置灰不可点 */
+/** 候选词单行：基础词 + 占用 / 模型支持提示；不可用时置灰不可点 */
 @Composable
 private fun VoiceCandidateRow(
     item: VoiceCandidateUi,
@@ -360,14 +389,6 @@ private fun VoiceCandidateRow(
             )
         }
         Spacer(Modifier.weight(1f))
-        if (item.hitCount > 0) {
-            Text(
-                text = "命中 ${item.hitCount}",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (enabled) scheme.onSurfaceVariant else scheme.outline,
-                modifier = Modifier.padding(end = Dimens.space8),
-            )
-        }
         if (status.isNotEmpty()) {
             Text(text = status, style = MaterialTheme.typography.labelSmall, color = foreground)
         }
@@ -847,7 +868,7 @@ fun ScriptManagerDialogContent(
                     state.voiceEnabled && state.hasVoiceButtons ->
                         "当前脚本包含语音命令按钮，语音唤醒无法关闭"
                     !state.micGranted ->
-                        "尚未授权录音权限，开启时会提示前往主页授权"
+                        "尚未授权麦克风权限，开启时会提示前往主页授权"
                     state.voiceEnabled ->
                         "已开启：新建按钮时可配置语音命令词"
                     else ->

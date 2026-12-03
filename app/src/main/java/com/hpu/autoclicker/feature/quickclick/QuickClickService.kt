@@ -118,6 +118,9 @@ class QuickClickService : Service() {
         /** 透传注入前等一帧多，让 NOT_TOUCHABLE 生效，否则注入手势会落回本悬浮窗 */
         private const val PASS_THROUGH_SWITCH_DELAY_MS = 24L
 
+        /** 自动点击/语音触发的落点压住悬浮窗时，切换 NOT_TOUCHABLE 后等待生效的时间 */
+        private const val GESTURE_PASS_THROUGH_DELAY_MS = 40L
+
         /** 透传长按的注入时长：需长于系统长按阈值，下层应用才会识别成长按 */
         private const val PASS_THROUGH_LONG_PRESS_MS = 800L
 
@@ -183,6 +186,10 @@ class QuickClickService : Service() {
     /** 每次透传注入的代号：丢弃超时/迟到的回调，避免旧回调恢复新一次注入的窗口状态 */
     private var passThroughGeneration = 0
     private val longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+
+    /** 自动点击/语音触发时临时让悬浮窗穿透（落点被悬浮窗遮挡时使用） */
+    private var gesturePassThroughActive = false
+    private var gesturePassThroughGeneration = 0
 
     /** 当前竖排吸附边缘：true = 左侧，false = 右侧。横竖屏切换后按它重新贴边 */
     private var dockedLeft = true
@@ -499,6 +506,8 @@ class QuickClickService : Service() {
         ui.isEditing = true
         lastMainTapAt = 0L   // 重置双击计时，避免刚进编辑态的下一次点击被误判为双击
         setMainAvailable(true)
+        // 编辑态不接收语音：停止监听并释放麦克风
+        syncVoiceListening()
         clampWindow()
         warnIfExpandedTooLarge()
     }
@@ -515,6 +524,8 @@ class QuickClickService : Service() {
         } else {
             clampWindow()
         }
+        // 退出编辑态：若总开关开启且仍有语音按钮，恢复监听
+        syncVoiceListening()
     }
 
     // ==================== 关闭悬浮窗 / 透明度 ====================
@@ -1000,8 +1011,7 @@ class QuickClickService : Service() {
     fun onVoiceKeywordHit(modelKeyword: String) {
         if (destroyed) return
         if (ui.isEditing) {
-            // 编辑态下按现有失败提示逻辑处理：Toast 告知，不静默吞掉
-            Toast.makeText(this, "编辑模式下语音触发已忽略", Toast.LENGTH_SHORT).show()
+            // 兜底：编辑态本应已停止监听，若仍收到命中则静默丢弃，不打扰用户
             DebugLog.i("QuickClick", "编辑态忽略语音命中")
             return
         }
@@ -1016,8 +1026,6 @@ class QuickClickService : Service() {
             VoiceWakeService.instance?.refreshKeywords()
             return
         }
-        // 命中统计按基础词累计（候选列表排序用），先记后执行
-        QuickClickStore.recordVoiceHit(this, configs[index].voiceKeyword)
         onChildClicked(index, configs[index])
     }
 
@@ -1031,14 +1039,18 @@ class QuickClickService : Service() {
      * 编号 1 对应「X」「X一」，编号 2/3 对应「X二」「X三」。
      */
     fun currentVoiceKeywords(): List<String> =
-        configs.flatMap { VoiceKeywordPool.modelKeywords(it.voiceKeyword, it.voiceIndex) }
-
-    /** 已配置语音的按钮数量（主页语音开关的可开启条件） */
-    fun currentVoiceButtonCount(): Int =
-        configs.count {
-            it.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD &&
-                VoiceKeywordPool.isWord(it.voiceKeyword)
+        configs.flatMap { cfg ->
+            if (!VoiceKeywordPool.isWord(cfg.voiceKeyword) ||
+                cfg.voiceIndex !in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD
+            ) {
+                emptyList()
+            } else {
+                VoiceKeywordPool.modelKeywords(cfg.voiceKeyword, cfg.voiceIndex)
+            }
         }
+
+    /** 是否应保持语音监听（主页与内部统一判断）：非编辑态 + 存在有效语音按钮 */
+    fun voiceShouldBeListening(): Boolean = !ui.isEditing && hasVoiceButtons()
 
     /** 语音唤醒监听状态角标（供语音服务在启停时切换，主线程调用） */
     fun setVoiceActive(active: Boolean) {
@@ -1058,9 +1070,20 @@ class QuickClickService : Service() {
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
+    /** 按「总开关 + 非编辑态 + 存在语音按钮」统一同步语音服务启停；编辑态下不监听 */
+    private fun syncVoiceListening() {
+        val shouldListen = QuickClickStore.isVoiceEnabled(this) && voiceShouldBeListening()
+        if (shouldListen) {
+            if (!isVoiceServiceRunning()) startVoiceServiceSafely()
+        } else {
+            stopService(Intent(this, VoiceWakeService::class.java))
+            ui.voiceActive = false
+        }
+    }
+
     /** 未授权录音：提示并拉起主页（可见时申请运行时权限），符合 Android 14 麦克风前台服务约束 */
     private fun requestMicPermissionFromHome() {
-        Toast.makeText(this, "请在主页授权录音权限", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "请在主页授权麦克风权限", Toast.LENGTH_SHORT).show()
         try {
             startActivity(
                 Intent(this, MainActivity::class.java).apply {
@@ -1101,26 +1124,18 @@ class QuickClickService : Service() {
     /** 总开关切换：开启时按需申请权限 / 启动服务；关闭时停止服务（有语音按钮时不允许关闭） */
     private fun applyVoiceMasterSwitch(enabled: Boolean) {
         QuickClickStore.setVoiceEnabled(this, enabled)
-        if (!enabled) {
-            stopService(Intent(this, VoiceWakeService::class.java))
-            ui.voiceActive = false
-            return
-        }
-        // 只有已存在语音按钮才启动监听；否则等用户新建带命令词的按钮后再启动
-        if (hasVoiceButtons()) {
-            startVoiceServiceSafely()
-        } else if (!hasRecordAudioPermission()) {
+        syncVoiceListening()
+        // 开启但尚无语音按钮且未授权时，先引导授权；后续新建带命令词的按钮后再启动监听
+        if (enabled && !hasVoiceButtons() && !hasRecordAudioPermission()) {
             requestMicPermissionFromHome()
         }
     }
 
-    /** 保存按钮后若带语音命令词，确保总开关开启并尝试启动监听 */
+    /** 保存按钮后若带语音命令词，确保总开关开启（编辑态下暂不启动，退出编辑态再启动） */
     private fun ensureVoiceStartedForCurrent() {
         if (!hasVoiceButtons()) return
         QuickClickStore.setVoiceEnabled(this, true)
-        if (!isVoiceServiceRunning()) {
-            startVoiceServiceSafely()
-        }
+        syncVoiceListening()
     }
 
     private fun isVoiceServiceRunning(): Boolean =
@@ -1132,10 +1147,11 @@ class QuickClickService : Service() {
 
     /**
      * 构建候选词快照（编辑弹框打开时调用一次）。
-     * 列表固定 10 项，可用性 = 模型完整支持该词；usedCount 表示其他按钮已占用的编号数。
+     * 列表固定 10 项，可用性 = 模型完整支持该词；usedCount 表示其他按钮已占用的编号数，
+     * createCount 表示该词被成功创建为语音按钮的次数（仅用于排序）。
      */
     private fun buildVoiceCandidates(editTarget: QuickClickConfig?): List<VoiceCandidateUi> {
-        val counts = QuickClickStore.loadVoiceHitCounts(this)
+        val counts = QuickClickStore.loadVoiceCreateCounts(this)
         return VoiceKeywordPool.words.map { word ->
             val used = configs
                 .filter { it !== editTarget && it.voiceKeyword == word }
@@ -1145,7 +1161,7 @@ class QuickClickService : Service() {
                 usedCount = used,
                 // sherpa-onnx 开放词汇：10 词池全部可用，不再依赖模型 supports
                 supported = true,
-                hitCount = counts[word] ?: 0,
+                createCount = counts[word] ?: 0,
             )
         }
     }
@@ -1169,6 +1185,8 @@ class QuickClickService : Service() {
         val keepIndex = form.voiceWord == word && form.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD
         form.voiceIndex = if (keepIndex) form.voiceIndex else VoiceKeywordPool.nextIndex(usedByOthers)
         form.voiceWord = word
+        // 选中命令词后自动作为按钮名称展示
+        form.name = word
     }
 
     /** 坐标动作：直接把配置里的屏幕绝对坐标交给手势执行 */
@@ -1185,6 +1203,9 @@ class QuickClickService : Service() {
     /**
      * 统一动作出口：识别坐标 → 随机偏移（整条链路只加一次）→ 按动作类型构造手势 → 注入。
      * 点击 / 双击 / 长按以该点为中心；滑动以该点为起点，终点 = 起点 + 方向 × 距离。
+     *
+     * 落点/路径压住悬浮窗时，注入的手势会被悬浮窗自己吞掉（表现为点击失败）。
+     * 这里先临时把悬浮窗置为不可触摸，等一帧生效后再注入，结束后恢复。
      */
     private fun performActionAt(
         svc: AutoClickerAccessibilityService,
@@ -1194,15 +1215,85 @@ class QuickClickService : Service() {
     ) {
         val start = applyRandomOffset(x, y, cfg)
         val gesture = buildActionGesture(start.x, start.y, cfg)
-        val submitted = svc.dispatchQuickGesture(gesture) { ok ->
-            if (!ok) {
-                Toast.makeText(this, "手势被系统取消，请重试", Toast.LENGTH_SHORT).show()
+        val blocked = blockIfGestureOverlapsWindow(start.x, start.y, cfg)
+        val dispatch = {
+            val submitted = svc.dispatchQuickGesture(gesture) { ok ->
+                endGesturePassThrough(blocked)
+                if (!ok) {
+                    Toast.makeText(this, "手势被系统取消，请重试", Toast.LENGTH_SHORT).show()
+                }
+            }
+            if (!submitted) {
+                endGesturePassThrough(blocked)
+                setMainAvailable(false)
+                Toast.makeText(this, "手势提交失败，请到系统设置检查无障碍服务", Toast.LENGTH_LONG).show()
             }
         }
-        if (!submitted) {
-            setMainAvailable(false)
-            Toast.makeText(this, "手势提交失败，请到系统设置检查无障碍服务", Toast.LENGTH_LONG).show()
+        if (blocked) {
+            matchHandler.postDelayed(dispatch, GESTURE_PASS_THROUGH_DELAY_MS)
+        } else {
+            dispatch()
         }
+    }
+
+    /** 手势落点/路径是否压住悬浮窗：是则临时置为不可触摸，返回是否切换过 */
+    private fun blockIfGestureOverlapsWindow(x: Float, y: Float, cfg: QuickClickConfig): Boolean {
+        if (!rootAdded || passThroughInjecting) return false
+        if (!gestureOverlapsWindow(x, y, cfg)) return false
+        gesturePassThroughGeneration++
+        gesturePassThroughActive = true
+        setWindowTouchable(false)
+        return true
+    }
+
+    /** 手势结束后恢复悬浮窗可触摸；用户手势透传进行中则交给它恢复 */
+    private fun endGesturePassThrough(blocked: Boolean) {
+        if (!blocked || !gesturePassThroughActive) return
+        gesturePassThroughActive = false
+        if (!passThroughInjecting) setWindowTouchable(true)
+    }
+
+    /** 点击/双击/长按看落点，滑动看起点到终点的包围盒 */
+    private fun gestureOverlapsWindow(x: Float, y: Float, cfg: QuickClickConfig): Boolean {
+        val loc = IntArray(2)
+        root.getLocationOnScreen(loc)
+        val left = loc[0].toFloat()
+        val top = loc[1].toFloat()
+        val right = left + root.width
+        val bottom = top + root.height
+        if (right <= left || bottom <= top) return false
+        fun inside(px: Float, py: Float) = px in left..right && py in top..bottom
+
+        if (cfg.actionType != QuickClickConfig.ACTION_SWIPE) return inside(x, y)
+        val (start, end) = swipeEndpoints(x, y, cfg)
+        val minX = minOf(start.x, end.x)
+        val maxX = maxOf(start.x, end.x)
+        val minY = minOf(start.y, end.y)
+        val maxY = maxOf(start.y, end.y)
+        return maxX >= left && minX <= right && maxY >= top && minY <= bottom
+    }
+
+    /** 滑动的实际起终点（含贴边夹取与反向回退），供手势构造与遮挡判断共用 */
+    private fun swipeEndpoints(x: Float, y: Float, cfg: QuickClickConfig): Pair<PointF, PointF> {
+        val (dx, dy) = swipeVector(cfg.swipeDirection)
+        val maxDistance = QuickClickConfig.maxSwipeDistance(getScreenWidth(), getScreenHeight())
+        val distance = cfg.swipeDistance
+            .coerceIn(QuickClickConfig.MIN_SWIPE_DISTANCE, maxDistance)
+            .toFloat()
+        var startX = x
+        var startY = y
+        var endX = clampGestureX(x + dx * distance)
+        var endY = clampGestureY(y + dy * distance)
+        // 贴着边沿时终点会被夹回起点，零长度路径系统直接判为无效手势；改为反向滑
+        if (startX == endX && startY == endY) {
+            startX = clampGestureX(x - dx * distance)
+            startY = clampGestureY(y - dy * distance)
+            endX = clampGestureX(x)
+            endY = clampGestureY(y)
+        }
+        // 两个方向都被夹平（屏幕比滑动距离还窄）时补一点位移，保证手势非零长度
+        if (startX == endX && startY == endY) endX = startX + 0.5f
+        return PointF(startX, startY) to PointF(endX, endY)
     }
 
     /**
@@ -1253,28 +1344,10 @@ class QuickClickService : Service() {
                 builder.addStroke(GestureDescription.StrokeDescription(tapPath(x, y), 0, duration))
             }
             QuickClickConfig.ACTION_SWIPE -> {
-                val (dx, dy) = swipeVector(cfg.swipeDirection)
-                val maxDistance = QuickClickConfig.maxSwipeDistance(getScreenWidth(), getScreenHeight())
-                val distance = cfg.swipeDistance
-                    .coerceIn(QuickClickConfig.MIN_SWIPE_DISTANCE, maxDistance)
-                    .toFloat()
-                var startX = x
-                var startY = y
-                var endX = clampGestureX(x + dx * distance)
-                var endY = clampGestureY(y + dy * distance)
-                // 贴着边沿时终点会被夹回起点，零长度路径系统直接判为无效手势（表现为「手势被系统取消」）。
-                // 改成从起点反向滑同样距离，落点仍是这个按钮对应的位置。
-                if (startX == endX && startY == endY) {
-                    startX = clampGestureX(x - dx * distance)
-                    startY = clampGestureY(y - dy * distance)
-                    endX = clampGestureX(x)
-                    endY = clampGestureY(y)
-                }
-                // 两个方向都被夹平（屏幕比滑动距离还窄）时补一点位移，保证手势非零长度
-                if (startX == endX && startY == endY) endX = startX + 0.5f
+                val (start, end) = swipeEndpoints(x, y, cfg)
                 val path = Path().apply {
-                    moveTo(startX, startY)
-                    lineTo(endX, endY)
+                    moveTo(start.x, start.y)
+                    lineTo(end.x, end.y)
                 }
                 val duration = cfg.swipeDuration.coerceIn(
                     QuickClickConfig.MIN_SWIPE_DURATION,
@@ -1772,6 +1845,8 @@ class QuickClickService : Service() {
                     randomOffsetRadiusText = editTarget.randomOffsetRadius.toString()
                     voiceWord = editTarget.voiceKeyword
                     voiceIndex = editTarget.voiceIndex
+                    voiceSwitchOn = editTarget.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD &&
+                        VoiceKeywordPool.isWord(editTarget.voiceKeyword)
                 }
             }
             val voiceCandidates = buildVoiceCandidates(editTarget)
@@ -1837,14 +1912,10 @@ class QuickClickService : Service() {
                         onPickCoordinate = { startCoordinatePick(form, dialogRef) },
                         screenWidth = getScreenWidth(),
                         screenHeight = getScreenHeight(),
-                        // 总开关关闭时不显示语音命令词区块
+                        // 语音唤醒总开关：关闭时单按钮语音开关置灰
                         voiceEnabled = voiceEnabled,
                         voiceCandidates = voiceCandidates,
                         onPickVoice = { word -> assignVoiceWord(form, editTarget, word) },
-                        onClearVoice = {
-                            form.voiceWord = ""
-                            form.voiceIndex = 0
-                        },
                     )
                 }
             }
@@ -1858,15 +1929,24 @@ class QuickClickService : Service() {
      * 校验不通过时弹 Toast 并返回 false（弹框保持打开，用户可继续修改）。
      */
     private fun commitConfigForm(form: QuickConfigFormState, editTarget: QuickClickConfig?): Boolean {
-        val name = limitQuickName(
-            form.name.trim().ifEmpty {
-                // 编辑时清空名称 → 保留原名；新建时清空 → 「按钮N」
-                editTarget?.name ?: "按钮${configs.size + 1}"
-            }
-        )
+        // 语音开关开启时必须有命令词；有命令词时以命令词作为按钮名称，不再使用手填名称
+        val voiceWord = if (form.voiceSwitchOn) form.voiceWord else ""
+        if (form.voiceSwitchOn && voiceWord.isEmpty()) {
+            Toast.makeText(this, "请选择语音命令词", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        val name = if (voiceWord.isNotEmpty()) {
+            voiceWord
+        } else {
+            limitQuickName(
+                form.name.trim().ifEmpty {
+                    // 编辑时清空名称 → 保留原名；新建时清空 → 「按钮N」
+                    editTarget?.name ?: "按钮${configs.size + 1}"
+                }
+            )
+        }
         val maxSwipeDistance = QuickClickConfig.maxSwipeDistance(getScreenWidth(), getScreenHeight())
         // 语音配置校验（可空）：基础词必须在 10 词池、模型完整支持、同词不超过 3 个语音按钮
-        val voiceWord = form.voiceWord
         var voiceIndex = 0
         if (voiceWord.isNotEmpty()) {
             if (!VoiceKeywordPool.isWord(voiceWord)) {
@@ -2001,6 +2081,8 @@ class QuickClickService : Service() {
             // 新按钮插到列表末尾：编辑态视图中即位于 + 之后
             configs.add(newConfig)
             clampWindow()
+            // 创建成功后累计该基础词的使用次数（仅用于候选列表排序）
+            if (voiceWord.isNotEmpty()) QuickClickStore.recordVoiceCreate(this, voiceWord)
             Toast.makeText(this, "已新建「$name」", Toast.LENGTH_SHORT).show()
         }
         // 命令词可能变化，同步刷新语音激活词（语音未开启时为空操作）
@@ -2040,6 +2122,11 @@ class QuickClickService : Service() {
             parentDialog?.dismiss()
             // 被删按钮的命令词随之失效，刷新语音激活词
             refreshVoiceKeywords()
+            // 删到没有语音按钮时同步关闭总开关并停服务，避免开关显示开但服务已停
+            if (!hasVoiceButtons()) {
+                QuickClickStore.setVoiceEnabled(this, false)
+            }
+            syncVoiceListening()
         }
     }
 
