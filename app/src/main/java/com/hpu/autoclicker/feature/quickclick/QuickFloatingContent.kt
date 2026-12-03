@@ -3,12 +3,16 @@ package com.hpu.autoclicker.feature.quickclick
 import android.view.MotionEvent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -33,8 +37,11 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hpu.autoclicker.R
+import com.hpu.autoclicker.core.theme.AppTheme
+import com.hpu.autoclicker.core.theme.Dimens
 import com.hpu.autoclicker.core.ui.FloatingSquareButton
 import com.hpu.autoclicker.core.ui.rememberRawTapDetector
+import com.hpu.autoclicker.feature.quickclick.voice.VoiceKeywordPool
 import kotlin.math.roundToInt
 
 /**
@@ -77,6 +84,9 @@ class QuickFloatingUiState {
      * 竖排在当前屏幕高度放不下时由 Service 切到横排（横屏 / 小窗口场景）。
      */
     var horizontal by mutableStateOf(false)
+
+    /** 语音唤醒监听中（主按钮右上角显示非侵入式角标，提示麦克风正被占用） */
+    var voiceActive by mutableStateOf(false)
 
     /** 展开区子按钮列表（原 Service 中内存态 configs） */
     val configs = mutableStateListOf<QuickClickConfig>()
@@ -175,7 +185,7 @@ fun QuickFloatingContent(
     }
 }
 
-/** 主悬浮总按钮：横排 / 竖排两种布局共用 */
+/** 主悬浮总按钮：横排 / 竖排两种布局共用；语音监听中时右上角叠加状态角标 */
 @Composable
 private fun QuickMainButton(
     state: QuickFloatingUiState,
@@ -183,21 +193,34 @@ private fun QuickMainButton(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val sem = AppTheme.colors
     FloatingSquareButton(
         modifier = modifier
             .graphicsLayer { alpha = state.mainAlpha }
             .pointerInteropFilter { onMainTouch(it) },
         pressed = state.mainPressed,
     ) {
-        Image(
-            painter = painterResource(R.drawable.ic_main),
-            contentDescription = "主按钮",
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(8.dp),
-            // 深色模式下主按钮底为浅青，着 onPrimary 保证图标对比度
-            colorFilter = ColorFilter.tint(scheme.onPrimary),
-        )
+        Box(modifier = Modifier.fillMaxSize()) {
+            Image(
+                painter = painterResource(R.drawable.ic_main),
+                contentDescription = "主按钮",
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(8.dp),
+                // 深色模式下主按钮底为浅青，着 onPrimary 保证图标对比度
+                colorFilter = ColorFilter.tint(scheme.onPrimary),
+            )
+            // 「语音已开」非侵入式角标：小绿点 + 表面色描边，不遮挡图标
+            if (state.voiceActive) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(8.dp)
+                        .background(sem.success, CircleShape)
+                        .border(1.5.dp, scheme.surface, CircleShape),
+                )
+            }
+        }
     }
 }
 
@@ -224,7 +247,18 @@ private fun ExpandedItems(
             horizontal = horizontal,
         )
     }
+    // 语音开启且同一基础词存在 ≥2 个按钮时，才在子按钮上显示编号角标（单按钮不显示，避免噪音）
+    val sameWordCount = if (state.voiceActive) {
+        state.configs.filter { it.voiceKeyword.isNotEmpty() }
+            .groupingBy { it.voiceKeyword }
+            .eachCount()
+    } else {
+        emptyMap()
+    }
     state.configs.forEachIndexed { index, cfg ->
+        val showIndex = state.voiceActive &&
+            cfg.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD &&
+            (sameWordCount[cfg.voiceKeyword] ?: 0) >= 2
         ChildRow(
             cfg = cfg,
             editing = state.isEditing,
@@ -232,6 +266,7 @@ private fun ExpandedItems(
             dragging = state.draggingConfig === cfg,
             dragOffsetX = if (state.draggingConfig === cfg) state.dragOffsetX else 0f,
             dragOffsetY = if (state.draggingConfig === cfg) state.dragOffsetY else 0f,
+            voiceBadge = if (showIndex) VoiceKeywordPool.badge(cfg.voiceIndex) else "",
             onRunTouch = { event -> onChildRunTouch(index, event) },
             onTouch = { event -> onChildTouch(index, event) },
             horizontal = horizontal,
@@ -296,6 +331,8 @@ private fun ChildRow(
     dragging: Boolean,
     dragOffsetX: Float,
     dragOffsetY: Float,
+    /** 语音编号角标文字（空串表示不显示） */
+    voiceBadge: String,
     onRunTouch: (MotionEvent) -> Boolean,
     onTouch: (MotionEvent) -> Boolean,
     horizontal: Boolean,
@@ -312,7 +349,26 @@ private fun ChildRow(
         // 拖动中的按钮浮起，投影更明显
         shadowElevation = if (dragging) 10.dp else 4.dp,
     ) {
-        ChildName(name = cfg.name, color = scheme.onPrimary)
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            ChildName(name = cfg.name, color = scheme.onPrimary)
+            // 语音编号角标（①②③）：表面色底 + 主题描边，叠在按钮右上角
+            if (voiceBadge.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .background(scheme.surface, CircleShape)
+                        .border(Dimens.strokeThin, scheme.primary, CircleShape)
+                        .padding(horizontal = Dimens.space4),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = voiceBadge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.primary,
+                    )
+                }
+            }
+        }
     }
 }
 

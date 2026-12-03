@@ -1,5 +1,6 @@
 package com.hpu.autoclicker.feature.quickclick
 
+import android.Manifest
 import android.accessibilityservice.GestureDescription
 import android.app.AlertDialog
 import android.app.Notification
@@ -9,6 +10,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -35,6 +37,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
+import androidx.core.content.ContextCompat
+import com.hpu.autoclicker.MainActivity
 import com.hpu.autoclicker.core.accessibility.AutoClickerAccessibilityService
 import com.hpu.autoclicker.core.components.AppButton
 import com.hpu.autoclicker.core.components.AppButtonVariant
@@ -53,6 +57,8 @@ import com.hpu.autoclicker.core.ui.ServiceDialogs
 import com.hpu.autoclicker.core.theme.AutoClickerTheme
 import com.hpu.autoclicker.core.util.DebugLog
 import com.hpu.autoclicker.core.util.ScriptNaming
+import com.hpu.autoclicker.feature.quickclick.voice.VoiceKeywordPool
+import com.hpu.autoclicker.feature.quickclick.voice.VoiceWakeService
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.random.Random
@@ -87,6 +93,14 @@ class QuickClickService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.hpu.autoclicker.STOP_QUICK_CLICK"
+
+        /**
+         * 服务运行实例：语音唤醒服务借此把命中命令词分发到现有执行链路
+         * （与 AutoClickerAccessibilityService.instance 同款模式，onDestroy 置空）。
+         */
+        @Volatile
+        var instance: QuickClickService? = null
+            private set
 
         /** 截屏前等待悬浮窗/弹框真正从画面消失的时间 */
         private const val HIDE_BEFORE_SCREENSHOT_MS = 150L
@@ -213,6 +227,7 @@ class QuickClickService : Service() {
     override fun onCreate() {
         super.onCreate()
         DebugLog.syncFrom(this)
+        instance = this
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
@@ -282,6 +297,10 @@ class QuickClickService : Service() {
             }
         }
 
+        // 悬浮窗已在前台时语音服务可能先于此处存在（如先开语音再重启代点器的场景不存在，
+        // 但保险起见按运行态初始化「语音已开」角标）
+        ui.voiceActive = VoiceWakeService.instance != null
+
         startForegroundIfNeeded()
 
         // 启动只显示总按钮的折叠态，由用户单击总按钮展开/折叠；
@@ -318,6 +337,10 @@ class QuickClickService : Service() {
 
     override fun onDestroy() {
         destroyed = true
+        instance = null
+        // 代点器悬浮窗关闭后语音命中没有执行对象，联动停止语音唤醒
+        // （VoiceWakeService.onDestroy 会广播通知主页刷新开关状态）
+        stopService(Intent(this, VoiceWakeService::class.java))
         // 通知 Activity 服务已停止
         sendBroadcast(Intent("com.hpu.autoclicker.SERVICE_STOPPED").setPackage(packageName))
         // overlay 弹框窗口不随服务销毁自动移除，先统一收掉，避免留在桌面上点不掉
@@ -966,6 +989,188 @@ class QuickClickService : Service() {
         }
     }
 
+    // ==================== 语音唤醒命中入口 ====================
+
+    /**
+     * 语音唤醒命中入口（由 VoiceWakeService 在主线程回调）。
+     * 只做「找到命令词对应的按钮」，执行完全复用 [onChildClicked]：
+     * 识别方式、动作类型、随机偏移、防抖、失败提示与手动点击子按钮完全一致。
+     * 语音命中不改变悬浮窗 UI 状态（不展开、不进编辑态）。
+     */
+    fun onVoiceKeywordHit(modelKeyword: String) {
+        if (destroyed) return
+        if (ui.isEditing) {
+            // 编辑态下按现有失败提示逻辑处理：Toast 告知，不静默吞掉
+            Toast.makeText(this, "编辑模式下语音触发已忽略", Toast.LENGTH_SHORT).show()
+            DebugLog.i("QuickClick", "编辑态忽略语音命中")
+            return
+        }
+        // 模型关键词（如「确认二」）→ 按钮：按按钮的基础词 + 编号反查激活关键词
+        val index = configs.indexOfFirst { cfg ->
+            cfg.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD &&
+                modelKeyword in VoiceKeywordPool.modelKeywords(cfg.voiceKeyword, cfg.voiceIndex)
+        }
+        if (index < 0) {
+            // 按钮已被删除但关键词仍在引擎激活集里的残留命中，丢弃并记日志
+            DebugLog.i("QuickClick", "语音命中词无对应按钮，已丢弃")
+            VoiceWakeService.instance?.refreshKeywords()
+            return
+        }
+        // 命中统计按基础词累计（候选列表排序用），先记后执行
+        QuickClickStore.recordVoiceHit(this, configs[index].voiceKeyword)
+        onChildClicked(index, configs[index])
+    }
+
+    /** 按钮列表变化（新建/修改/删除/加载脚本）后刷新语音激活词；语音未开启时是空操作 */
+    private fun refreshVoiceKeywords() {
+        VoiceWakeService.instance?.refreshKeywords()
+    }
+
+    /**
+     * 当前按钮列表注册到引擎的全部模型关键词（供语音服务收集激活词，主线程调用）。
+     * 编号 1 对应「X」「X一」，编号 2/3 对应「X二」「X三」。
+     */
+    fun currentVoiceKeywords(): List<String> =
+        configs.flatMap { VoiceKeywordPool.modelKeywords(it.voiceKeyword, it.voiceIndex) }
+
+    /** 已配置语音的按钮数量（主页语音开关的可开启条件） */
+    fun currentVoiceButtonCount(): Int =
+        configs.count {
+            it.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD &&
+                VoiceKeywordPool.isWord(it.voiceKeyword)
+        }
+
+    /** 语音唤醒监听状态角标（供语音服务在启停时切换，主线程调用） */
+    fun setVoiceActive(active: Boolean) {
+        ui.voiceActive = active
+    }
+
+    // ==================== 语音唤醒总开关（脚本管理） ====================
+
+    /** 当前按钮列表里是否存在有效语音按钮 */
+    private fun hasVoiceButtons(): Boolean =
+        configs.any {
+            it.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD &&
+                VoiceKeywordPool.isWord(it.voiceKeyword)
+        }
+
+    private fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /** 未授权录音：提示并拉起主页（可见时申请运行时权限），符合 Android 14 麦克风前台服务约束 */
+    private fun requestMicPermissionFromHome() {
+        Toast.makeText(this, "请在主页授权录音权限", Toast.LENGTH_SHORT).show()
+        try {
+            startActivity(
+                Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra(MainActivity.EXTRA_REQUEST_MIC, true)
+                }
+            )
+        } catch (e: Exception) {
+            DebugLog.i("QuickClick", "拉起主页申请录音权限失败：${e.message}")
+        }
+    }
+
+    /**
+     * 尝试启动语音前台服务。Android 14+ 在非可见场景可能被系统拒绝，
+     * 此时转主页（可见时由主页 onResume 启动），不弹崩溃。
+     */
+    private fun startVoiceServiceSafely(): Boolean {
+        if (!hasRecordAudioPermission()) {
+            requestMicPermissionFromHome()
+            return false
+        }
+        return try {
+            ContextCompat.startForegroundService(this, Intent(this, VoiceWakeService::class.java))
+            true
+        } catch (e: Exception) {
+            DebugLog.i("QuickClick", "后台启动语音服务受限，转主页启动：${e.message}")
+            try {
+                startActivity(
+                    Intent(this, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                )
+            } catch (_: Exception) {
+            }
+            false
+        }
+    }
+
+    /** 总开关切换：开启时按需申请权限 / 启动服务；关闭时停止服务（有语音按钮时不允许关闭） */
+    private fun applyVoiceMasterSwitch(enabled: Boolean) {
+        QuickClickStore.setVoiceEnabled(this, enabled)
+        if (!enabled) {
+            stopService(Intent(this, VoiceWakeService::class.java))
+            ui.voiceActive = false
+            return
+        }
+        // 只有已存在语音按钮才启动监听；否则等用户新建带命令词的按钮后再启动
+        if (hasVoiceButtons()) {
+            startVoiceServiceSafely()
+        } else if (!hasRecordAudioPermission()) {
+            requestMicPermissionFromHome()
+        }
+    }
+
+    /** 保存按钮后若带语音命令词，确保总开关开启并尝试启动监听 */
+    private fun ensureVoiceStartedForCurrent() {
+        if (!hasVoiceButtons()) return
+        QuickClickStore.setVoiceEnabled(this, true)
+        if (!isVoiceServiceRunning()) {
+            startVoiceServiceSafely()
+        }
+    }
+
+    private fun isVoiceServiceRunning(): Boolean =
+        (getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager)
+            .getRunningServices(Int.MAX_VALUE)
+            .any { it.service.className == VoiceWakeService::class.java.name }
+
+    // ==================== 语音候选列表 ====================
+
+    /**
+     * 构建候选词快照（编辑弹框打开时调用一次）。
+     * 列表固定 10 项，可用性 = 模型完整支持该词；usedCount 表示其他按钮已占用的编号数。
+     */
+    private fun buildVoiceCandidates(editTarget: QuickClickConfig?): List<VoiceCandidateUi> {
+        val counts = QuickClickStore.loadVoiceHitCounts(this)
+        return VoiceKeywordPool.words.map { word ->
+            val used = configs
+                .filter { it !== editTarget && it.voiceKeyword == word }
+                .count { it.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD }
+            VoiceCandidateUi(
+                word = word,
+                usedCount = used,
+                // sherpa-onnx 开放词汇：10 词池全部可用，不再依赖模型 supports
+                supported = true,
+                hitCount = counts[word] ?: 0,
+            )
+        }
+    }
+
+    /**
+     * 用户从候选列表选定基础词：自动分配编号。
+     * 同一按钮改选同词时保留原编号；改选其他词时按新词已用编号的最大号 + 1 分配。
+     */
+    private fun assignVoiceWord(form: QuickConfigFormState, editTarget: QuickClickConfig?, word: String) {
+        val usedByOthers = configs
+            .filter { it !== editTarget && it.voiceKeyword == word }
+            .mapNotNull { it.voiceIndex.takeIf { i -> i in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD } }
+        if (usedByOthers.size >= VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD) {
+            Toast.makeText(
+                this,
+                "「$word」最多支持 ${VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD} 个语音按钮",
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        val keepIndex = form.voiceWord == word && form.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD
+        form.voiceIndex = if (keepIndex) form.voiceIndex else VoiceKeywordPool.nextIndex(usedByOthers)
+        form.voiceWord = word
+    }
+
     /** 坐标动作：直接把配置里的屏幕绝对坐标交给手势执行 */
     private fun executeCoordinateClick(cfg: QuickClickConfig) {
         val svc = AutoClickerAccessibilityService.instance
@@ -1565,8 +1770,12 @@ class QuickClickService : Service() {
                     swipeDurationText = editTarget.swipeDuration.toString()
                     randomOffsetEnabled = editTarget.randomOffsetEnabled
                     randomOffsetRadiusText = editTarget.randomOffsetRadius.toString()
+                    voiceWord = editTarget.voiceKeyword
+                    voiceIndex = editTarget.voiceIndex
                 }
             }
+            val voiceCandidates = buildVoiceCandidates(editTarget)
+            val voiceEnabled = QuickClickStore.isVoiceEnabled(this)
             val isEdit = editTarget != null
             // 弹框实例需在 Compose 内容之前声明：截图/取点回调要先隐藏弹框窗口
             var dialogRef: AlertDialog? = null
@@ -1628,6 +1837,14 @@ class QuickClickService : Service() {
                         onPickCoordinate = { startCoordinatePick(form, dialogRef) },
                         screenWidth = getScreenWidth(),
                         screenHeight = getScreenHeight(),
+                        // 总开关关闭时不显示语音命令词区块
+                        voiceEnabled = voiceEnabled,
+                        voiceCandidates = voiceCandidates,
+                        onPickVoice = { word -> assignVoiceWord(form, editTarget, word) },
+                        onClearVoice = {
+                            form.voiceWord = ""
+                            form.voiceIndex = 0
+                        },
                     )
                 }
             }
@@ -1648,6 +1865,32 @@ class QuickClickService : Service() {
             }
         )
         val maxSwipeDistance = QuickClickConfig.maxSwipeDistance(getScreenWidth(), getScreenHeight())
+        // 语音配置校验（可空）：基础词必须在 10 词池、模型完整支持、同词不超过 3 个语音按钮
+        val voiceWord = form.voiceWord
+        var voiceIndex = 0
+        if (voiceWord.isNotEmpty()) {
+            if (!VoiceKeywordPool.isWord(voiceWord)) {
+                Toast.makeText(this, "语音基础词无效", Toast.LENGTH_SHORT).show()
+                return false
+            }
+            val usedByOthers = configs
+                .filter { it !== editTarget && it.voiceKeyword == voiceWord }
+                .mapNotNull {
+                    it.voiceIndex.takeIf { i -> i in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD }
+                }
+            if (usedByOthers.size >= VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD) {
+                Toast.makeText(
+                    this,
+                    "「$voiceWord」最多支持 ${VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD} 个语音按钮",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                return false
+            }
+            // 未变更基础词时保留原编号；否则按已用编号重新分配
+            voiceIndex = form.voiceIndex
+                .takeIf { it in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD && it !in usedByOthers }
+                ?: VoiceKeywordPool.nextIndex(usedByOthers)
+        }
         // 超范围输入按上限保存并明确提示，避免用户误以为输入值已生效
         if (form.actionType == QuickClickConfig.ACTION_LONG_PRESS && form.longPressExceedsLimit()) {
             Toast.makeText(
@@ -1730,6 +1973,8 @@ class QuickClickService : Service() {
             swipeDuration = form.swipeDurationOrDefault(),
             randomOffsetEnabled = form.randomOffsetEnabled,
             randomOffsetRadius = form.randomOffsetRadiusOrDefault(),
+            voiceKeyword = voiceWord,
+            voiceIndex = voiceIndex,
         )
 
         // 清理不再被任何按钮引用的模板图：换图时删旧图；改类型后删临时新图
@@ -1758,6 +2003,10 @@ class QuickClickService : Service() {
             clampWindow()
             Toast.makeText(this, "已新建「$name」", Toast.LENGTH_SHORT).show()
         }
+        // 命令词可能变化，同步刷新语音激活词（语音未开启时为空操作）
+        refreshVoiceKeywords()
+        // 带语音命令词的按钮保存后，确保总开关开启并启动监听
+        if (voiceWord.isNotEmpty()) ensureVoiceStartedForCurrent()
         return true
     }
 
@@ -1789,6 +2038,8 @@ class QuickClickService : Service() {
             clampWindow()
             Toast.makeText(this, "已删除「${editTarget.name}」", Toast.LENGTH_SHORT).show()
             parentDialog?.dismiss()
+            // 被删按钮的命令词随之失效，刷新语音激活词
+            refreshVoiceKeywords()
         }
     }
 
@@ -1806,9 +2057,12 @@ class QuickClickService : Service() {
             val state = ScriptManagerState()
             val host = ServiceComposeHost()
             var dialogRef: AlertDialog? = null
-            // 重新读取脚本列表 → 触发 Compose 刷新（等价原来的 removeAllViews + 逐行 addView）
+            // 重新读取脚本列表与语音开关状态 → 触发 Compose 刷新
             val refresh: () -> Unit = {
                 state.scripts = QuickClickStore.loadScripts(this)
+                state.voiceEnabled = QuickClickStore.isVoiceEnabled(this)
+                state.hasVoiceButtons = hasVoiceButtons()
+                state.micGranted = hasRecordAudioPermission()
             }
 
             dialogRef = ServiceDialogs.show(
@@ -1834,6 +2088,18 @@ class QuickClickService : Service() {
                         onLoadScript = { script -> handleLoadScript(script, dialogRef, refresh) },
                         onRenameScript = { script -> handleRenameScript(script, refresh) },
                         onDeleteScript = { script -> handleDeleteScript(script, refresh) },
+                        onToggleVoice = { enabled ->
+                            if (!enabled && hasVoiceButtons()) {
+                                Toast.makeText(
+                                    this@QuickClickService,
+                                    "当前脚本包含语音命令按钮，无法关闭语音唤醒",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } else {
+                                applyVoiceMasterSwitch(enabled)
+                            }
+                            refresh()
+                        },
                     )
                 }
             }
@@ -1924,6 +2190,24 @@ class QuickClickService : Service() {
         clampWindow()
         dialog?.dismiss()
         Toast.makeText(this, "已加载脚本「${script.name}」", Toast.LENGTH_SHORT).show()
+        // 脚本切换后关键词集合整体变化，刷新语音激活词
+        refreshVoiceKeywords()
+        // 总开关跟随脚本：含语音按钮 → 开启（且不可关闭）；不含 → 关闭并停止监听
+        val hasVoice = script.configs.any {
+            it.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD &&
+                VoiceKeywordPool.isWord(it.voiceKeyword)
+        }
+        QuickClickStore.setVoiceEnabled(this, hasVoice)
+        if (hasVoice) {
+            if (!hasRecordAudioPermission()) {
+                requestMicPermissionFromHome()
+            } else if (!isVoiceServiceRunning()) {
+                startVoiceServiceSafely()
+            }
+        } else {
+            stopService(Intent(this, VoiceWakeService::class.java))
+            ui.voiceActive = false
+        }
     }
 
     /** 悬浮框上已有按钮时，加载脚本前确认覆盖 */

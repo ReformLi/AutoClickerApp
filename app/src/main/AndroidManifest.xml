@@ -10,6 +10,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Android 13(API 33) 起前台服务通知需要用户授权后才可见（影响通知栏「停止」入口） -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 语音唤醒（代点器可选）：录音 + 麦克风类型前台服务（API 34 起必须声明类型权限） -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
     <application
         android:allowBackup="false"
@@ -37,6 +40,15 @@
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- 语音唤醒服务（代点器可选）：独立于三个悬浮窗服务的轻量前台服务，
+             持有麦克风做关键词监听，命中后回调代点器现有执行链路。
+             Android 14+ 要求 microphone 类型前台服务必须在应用可见时由用户操作启动 -->
+        <service
+            android:name=".feature.quickclick.voice.VoiceWakeService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
 
         <!-- 声明无障碍服务，权限设为 android.permission.BIND_ACCESSIBILITY_SERVICE -->
         <service

@@ -52,6 +52,8 @@ data class MainUiState(
     val mode: AppMode = AppMode.CLICKER,
     val hasOverlayPermission: Boolean = false,
     val hasAccessibilityPermission: Boolean = false,
+    /** 录音权限（语音唤醒的可选前置，仅在权限列表中展示，不参与启动判定） */
+    val hasRecordAudioPermission: Boolean = false,
     val isServiceRunning: Boolean = false,
 ) {
     val allPermissionsGranted: Boolean
@@ -133,6 +135,13 @@ fun MainScreen(
                     ok = state.hasAccessibilityPermission,
                     okText = "已开启",
                     badText = "未开启",
+                )
+                StatusDivider()
+                StatusRow(
+                    title = "录音权限",
+                    ok = state.hasRecordAudioPermission,
+                    okText = "已授权",
+                    badText = "未授权",
                 )
                 StatusDivider()
                 StatusRow(

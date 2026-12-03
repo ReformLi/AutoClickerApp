@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.widget.Toast
+import com.hpu.autoclicker.core.util.DebugLog
+import com.hpu.autoclicker.feature.quickclick.voice.VoiceKeywordPool
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -38,6 +40,9 @@ data class QuickClickConfig(
     val swipeDuration: Long = 300L,           // 滑动时长 ms [100,2000]
     val randomOffsetEnabled: Boolean = true,  // 识别坐标随机偏移
     val randomOffsetRadius: Int = 5,          // 偏移半径 px [0,50]，0 等同关闭
+    // ===== 语音唤醒（可选）=====
+    val voiceKeyword: String = "",            // 语音基础词（10 词池之一），空 = 不参与语音监听
+    val voiceIndex: Int = 0,                  // 语音编号 1~3（同基础词多按钮消歧），0 = 未配置
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("name", name)
@@ -58,6 +63,8 @@ data class QuickClickConfig(
         put("actionType", actionType)
         put("randomOffsetEnabled", randomOffsetEnabled)
         put("randomOffsetRadius", randomOffsetRadius)
+        put("voiceKeyword", voiceKeyword)
+        put("voiceIndex", voiceIndex)
         // 参数按类型序列化：换回点击后不残留别的动作的无效参数
         put("actionParams", JSONObject().apply {
             when (actionType) {
@@ -121,6 +128,11 @@ data class QuickClickConfig(
         fun fromJson(o: JSONObject): QuickClickConfig {
             val actionType = validActionType(o.optString("actionType", ACTION_CLICK))
             val params = o.optJSONObject("actionParams")
+            // 语音配置迁移：旧「逗号分隔多说法」或池外词一律清空，缺字段按空补默认，其余字段不受影响
+            val voice = normalizeVoice(
+                rawKeyword = o.optString("voiceKeyword", ""),
+                rawIndex = o.optInt("voiceIndex", 0),
+            )
             return QuickClickConfig(
                 name = o.optString("name", "按钮"),
                 type = o.optString("type", TYPE_TEXT),
@@ -149,7 +161,30 @@ data class QuickClickConfig(
                 randomOffsetEnabled = o.optBoolean("randomOffsetEnabled", true),
                 randomOffsetRadius = o.optInt("randomOffsetRadius", 5)
                     .coerceIn(0, MAX_RANDOM_RADIUS),
+                voiceKeyword = voice.first,
+                voiceIndex = voice.second,
             )
+        }
+
+        /**
+         * 语音配置规范化 / 迁移。
+         * 有效条件：基础词在 10 词池内、不含逗号（旧多说法写法）、编号在 1~3；
+         * 任一不满足即同时清空（基础词空串 + 编号 0），并记 DebugLog，不弹窗打断加载。
+         */
+        private fun normalizeVoice(rawKeyword: String, rawIndex: Int): Pair<String, Int> {
+            val word = rawKeyword.trim()
+            if (word.isEmpty()) return "" to 0
+            val legacyMulti = word.contains(',') || word.contains('，')
+            val valid = !legacyMulti && VoiceKeywordPool.isWord(word) &&
+                rawIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD
+            if (!valid) {
+                DebugLog.d(
+                    "QuickClick",
+                    "语音配置不兼容已清空（多说法/池外词/编号异常），不影响其他字段",
+                )
+                return "" to 0
+            }
+            return word to rawIndex
         }
     }
 }
@@ -220,6 +255,8 @@ object QuickClickStore {
     private const val KEY_SCRIPTS_BACKUP = "scripts_unreadable_backup"
     private const val KEY_DEBOUNCE = "debounce"               // 防抖间隔 ms
     private const val KEY_WINDOW_ALPHA = "window_alpha"       // 悬浮窗不透明度 [0.2, 1]
+    private const val KEY_VOICE_HITS = "voice_hit_counts"     // 语音基础词命中次数 JSON 对象
+    private const val KEY_VOICE_ENABLED = "voice_enabled"     // 语音唤醒总开关（默认关）
     private const val TAG = "QuickClick"
 
     /** 不透明度下限：留一点可见度，避免调成全透明后无法再找到悬浮窗 */
@@ -389,5 +426,41 @@ object QuickClickStore {
             .edit()
             .putFloat(KEY_WINDOW_ALPHA, alpha.coerceIn(MIN_WINDOW_ALPHA, 1f))
             .apply()
+    }
+
+    /** 语音唤醒总开关（脚本管理里的总开关，默认关闭） */
+    fun isVoiceEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_VOICE_ENABLED, false)
+
+    fun setVoiceEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_VOICE_ENABLED, enabled).apply()
+    }
+
+    // ==================== 语音命中次数（候选列表排序用） ====================
+
+    /** 读取「基础词 → 累计命中次数」，格式为 JSON 对象；解析失败按空表处理，不改动原数据 */
+    fun loadVoiceHitCounts(context: Context): Map<String, Int> {
+        val raw = prefs(context).getString(KEY_VOICE_HITS, null) ?: return emptyMap()
+        return try {
+            val obj = JSONObject(raw)
+            val map = HashMap<String, Int>()
+            for (key in obj.keys()) {
+                if (VoiceKeywordPool.isWord(key)) map[key] = obj.optInt(key, 0)
+            }
+            map
+        } catch (e: Exception) {
+            DebugLog.d(TAG, "语音命中计数解析失败，按空表处理：${e.message}")
+            emptyMap()
+        }
+    }
+
+    /** 某基础词命中一次，计数 +1。计数不随脚本切换清零 */
+    fun recordVoiceHit(context: Context, word: String) {
+        if (!VoiceKeywordPool.isWord(word)) return
+        val counts = loadVoiceHitCounts(context).toMutableMap()
+        counts[word] = (counts[word] ?: 0) + 1
+        val obj = JSONObject()
+        for ((k, v) in counts) obj.put(k, v)
+        prefs(context).edit().putString(KEY_VOICE_HITS, obj.toString()).apply()
     }
 }

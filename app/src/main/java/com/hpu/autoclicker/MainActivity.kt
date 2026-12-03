@@ -29,6 +29,8 @@ import com.hpu.autoclicker.feature.clicker.FloatingWindowService
 import com.hpu.autoclicker.feature.main.MainScreen
 import com.hpu.autoclicker.feature.main.MainUiState
 import com.hpu.autoclicker.feature.quickclick.QuickClickService
+import com.hpu.autoclicker.feature.quickclick.QuickClickStore
+import com.hpu.autoclicker.feature.quickclick.voice.VoiceWakeService
 import com.hpu.autoclicker.feature.recorder.RecorderService
 import com.hpu.autoclicker.core.theme.AutoClickerTheme
 import com.hpu.autoclicker.core.util.DebugLog
@@ -37,6 +39,9 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val REQUEST_OVERLAY_PERMISSION = 1001
+
+        /** 代点器脚本管理请求录音授权时携带：主页可见时弹出系统权限框 */
+        const val EXTRA_REQUEST_MIC = "extra_request_mic"
 
         // 功能模式持久化：clicker / quick_click / recorder；
         // 旧版本的 old / new 由 AppMode.fromPref 自动迁移
@@ -84,6 +89,20 @@ class MainActivity : AppCompatActivity() {
             if (!granted) toast("未授权通知，前台服务通知栏入口将不可见")
         }
 
+    /**
+     * 录音权限（语音唤醒的可选前置）：主页只负责授权与状态展示，
+     * 授权成功后若脚本管理总开关已开则补齐监听服务。
+     */
+    private val micPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                refreshPermissionAndServiceState()
+                syncVoiceServiceIfNeeded()
+            } else {
+                toast("未授权录音，语音唤醒无法开启")
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         DebugLog.syncFrom(this)
@@ -113,17 +132,32 @@ class MainActivity : AppCompatActivity() {
 
         val filter = IntentFilter("com.hpu.autoclicker.SERVICE_STOPPED")
         ContextCompat.registerReceiver(this, serviceStoppedReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        // 语音唤醒服务自行停止（通知栏「停止」/ 命令词清空 / 代点器联动关闭）时刷新开关
+        val voiceFilter = IntentFilter(VoiceWakeService.ACTION_VOICE_STOPPED)
+        ContextCompat.registerReceiver(this, voiceStoppedReceiver, voiceFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        // 脚本管理点开关时可能携带「申请录音权限」的意图
+        handleMicRequest(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleMicRequest(intent)
+        refreshPermissionAndServiceState()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         modeSwitchHandler.removeCallbacksAndMessages(null)
         unregisterReceiver(serviceStoppedReceiver)
+        unregisterReceiver(voiceStoppedReceiver)
     }
 
     override fun onResume() {
         super.onResume()
         refreshPermissionAndServiceState()
+        // 主页可见时补齐语音监听（Android 14+ 麦克风前台服务必须在可见时启动）
+        syncVoiceServiceIfNeeded()
     }
 
     /**
@@ -185,6 +219,15 @@ class MainActivity : AppCompatActivity() {
             if (intent?.action == "com.hpu.autoclicker.SERVICE_STOPPED") {
                 isServiceRunning = false
                 updateToggleButton()
+            }
+        }
+    }
+
+    // 语音唤醒服务停止广播：刷新主页开关（服务可能从通知栏/边界逻辑自行退出）
+    private val voiceStoppedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == VoiceWakeService.ACTION_VOICE_STOPPED) {
+                refreshPermissionAndServiceState()
             }
         }
     }
@@ -264,8 +307,50 @@ class MainActivity : AppCompatActivity() {
             mode = currentMode(),
             hasOverlayPermission = hasOverlay,
             hasAccessibilityPermission = hasAccessibility,
+            hasRecordAudioPermission = hasRecordAudioPermission(),
             isServiceRunning = isServiceRunning,
         )
+    }
+
+    // ==================== 录音权限与语音监听补齐 ====================
+
+    private fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /** 脚本管理发起授权时携带 EXTRA_REQUEST_MIC，主页可见时弹出系统权限框 */
+    private fun handleMicRequest(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_REQUEST_MIC, false) != true) return
+        intent.removeExtra(EXTRA_REQUEST_MIC)
+        if (!hasRecordAudioPermission()) {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    /**
+     * 语音监听由脚本管理的总开关驱动；主页只负责展示与授权。
+     * 但 Android 14+ 麦克风前台服务必须在应用可见时启动，因此在主页可见时补齐启动；
+     * 开关关闭 / 非代点器 / 无权限 / 代点器未运行时停止监听。
+     */
+    private fun syncVoiceServiceIfNeeded() {
+        // 总开关开、有录音权限、代点器在运行且至少有一个语音按钮时才需要监听
+        val desired = currentMode() == AppMode.QUICK_CLICK &&
+            QuickClickStore.isVoiceEnabled(this) &&
+            hasRecordAudioPermission() &&
+            (QuickClickService.instance?.currentVoiceButtonCount() ?: 0) > 0
+        val running = isFloatingServiceRunning(VoiceWakeService::class.java)
+        when {
+            desired && !running -> {
+                try {
+                    ContextCompat.startForegroundService(
+                        this, Intent(this, VoiceWakeService::class.java)
+                    )
+                } catch (e: Exception) {
+                    DebugLog.i("MainActivity", "启动语音服务失败：${e.message}")
+                }
+            }
+            !desired && running -> stopService(Intent(this, VoiceWakeService::class.java))
+        }
     }
 
     /** 按当前模式返回对应的前台服务 */

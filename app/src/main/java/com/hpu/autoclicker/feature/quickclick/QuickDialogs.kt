@@ -10,11 +10,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -24,9 +28,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
+import com.hpu.autoclicker.core.components.AppBadge
+import com.hpu.autoclicker.core.components.AppBadgeTone
 import com.hpu.autoclicker.core.components.AppButton
 import com.hpu.autoclicker.core.components.AppButtonVariant
 import com.hpu.autoclicker.core.components.AppCard
@@ -34,9 +41,11 @@ import com.hpu.autoclicker.core.components.AppCheckboxRow
 import com.hpu.autoclicker.core.components.AppCaption
 import com.hpu.autoclicker.core.components.AppFieldLabel
 import com.hpu.autoclicker.core.components.AppScriptList
+import com.hpu.autoclicker.core.components.AppSectionTitle
 import com.hpu.autoclicker.core.components.AppSegmentedControl
 import com.hpu.autoclicker.core.components.AppTextField
 import com.hpu.autoclicker.core.theme.Dimens
+import com.hpu.autoclicker.feature.quickclick.voice.VoiceKeywordPool
 
 /**
  * 代点器（快捷点击）的两个服务内弹框（原 dialog_quick_click_config.xml / dialog_script_manager.xml）。
@@ -81,6 +90,11 @@ class QuickConfigFormState {
     var randomOffsetEnabled by mutableStateOf(true)        // 随机坐标偏移
     var randomOffsetRadiusText by mutableStateOf("5")      // 偏移半径 px
 
+    // ===== 语音唤醒（可选）=====
+    var voiceWord by mutableStateOf("")                    // 已选基础词（10 词池之一，空 = 未配置）
+    var voiceIndex by mutableStateOf(0)                    // 编号 1~3（自动分配），0 = 未配置
+    var showVoiceCandidates by mutableStateOf(false)       // 候选列表是否展开
+
     /** 表单图像参数是否合法（供保存前校验） */
     fun thresholdOrDefault(): Float = thresholdText.toFloatOrNull()?.coerceIn(0f, 1f) ?: 0.80f
     fun scaleOrDefault(): Int = scaleText.toIntOrNull()?.coerceIn(1, 4) ?: 2
@@ -116,6 +130,14 @@ class QuickConfigFormState {
         (swipeDistanceText.toIntOrNull() ?: 0) > maxDistance
 }
 
+/** 候选词快照：基础词 + 其他按钮已占用的语音按钮数 + 模型是否支持 + 历史命中次数 */
+data class VoiceCandidateUi(
+    val word: String,
+    val usedCount: Int,
+    val supported: Boolean,
+    val hitCount: Int,
+)
+
 /**
  * 新建快捷按钮弹框的正文 —— 外框（标题 / 分隔线 / 底部按钮）由
  * [com.hpu.autoclicker.core.components.AppDialogPanel] 统一提供，这里只放表单内容。
@@ -130,6 +152,11 @@ fun QuickConfigDialogContent(
     screenshotSupported: Boolean = true,
     screenWidth: Int = 0,
     screenHeight: Int = 0,
+    /** 语音唤醒总开关是否开启：关闭时不展示语音命令词区块 */
+    voiceEnabled: Boolean = true,
+    voiceCandidates: List<VoiceCandidateUi> = emptyList(),
+    onPickVoice: (String) -> Unit = {},
+    onClearVoice: () -> Unit = {},
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         AppFieldLabel(text = "按钮名称（可选）")
@@ -187,6 +214,163 @@ fun QuickConfigDialogContent(
             state = state,
             maxSwipeDistance = QuickClickConfig.maxSwipeDistance(screenWidth, screenHeight),
         )
+
+        // 语音唤醒（可选）：仅在总开关开启时展示，从固定 10 词池选择基础词
+        if (voiceEnabled) {
+            VoiceKeywordSection(
+                state = state,
+                candidates = voiceCandidates,
+                onPickVoice = onPickVoice,
+                onClearVoice = onClearVoice,
+            )
+        }
+    }
+}
+
+// ==================== 语音命令词 ====================
+
+/**
+ * 语音命令词区块：从固定 10 词池选择基础词，编号由系统自动分配；
+ * 模型不支持的基础词置灰，高频日常用语给出易误触发警告（非阻断）。
+ */
+@Composable
+private fun VoiceKeywordSection(
+    state: QuickConfigFormState,
+    candidates: List<VoiceCandidateUi>,
+    onPickVoice: (String) -> Unit,
+    onClearVoice: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val selected = state.voiceWord
+    val risky = selected.isNotEmpty() && selected in VoiceKeywordPool.highRiskWords
+
+    AppCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = Dimens.blockGap),
+        border = BorderStroke(Dimens.strokeThin, scheme.outlineVariant),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            AppFieldLabel(text = "语音命令词（可选）")
+            Spacer(Modifier.weight(1f))
+            if (selected.isNotEmpty()) {
+                AppBadge(
+                    text = "$selected ${VoiceKeywordPool.badge(state.voiceIndex)}".trim(),
+                    tone = AppBadgeTone.Success,
+                )
+            } else {
+                AppBadge(text = "未配置", tone = AppBadgeTone.Neutral)
+            }
+        }
+        AppButton(
+            text = if (state.showVoiceCandidates) "收起候选词" else "选择命令词",
+            onClick = { state.showVoiceCandidates = !state.showVoiceCandidates },
+            variant = AppButtonVariant.Outlined,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = Dimens.fieldGap),
+        )
+        if (state.showVoiceCandidates) {
+            // 按全局命中次数降序；次数相同按 10 词池原顺序（不做搜索框）
+            val sorted = candidates.sortedWith(
+                compareByDescending<VoiceCandidateUi> { it.hitCount }
+                    .thenBy { VoiceKeywordPool.words.indexOf(it.word) }
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = Dimens.fieldGap),
+            ) {
+                sorted.forEach { item ->
+                    VoiceCandidateRow(
+                        item = item,
+                        selected = item.word == selected,
+                        selectedIndex = if (item.word == selected) state.voiceIndex else 0,
+                        onClick = { onPickVoice(item.word) },
+                    )
+                }
+            }
+        }
+        if (selected.isNotEmpty()) {
+            AppButton(
+                text = "清除语音命令词",
+                onClick = {
+                    onClearVoice()
+                    state.showVoiceCandidates = false
+                },
+                variant = AppButtonVariant.Text,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = Dimens.space4),
+            )
+        }
+        if (risky) {
+            AppCaption(
+                text = "「$selected」属于高频日常用语，容易误触发，建议更换",
+                color = scheme.error,
+                modifier = Modifier.padding(top = Dimens.space4),
+            )
+        }
+        AppCaption(
+            text = "同一基础词最多 ${VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD} 个语音按钮，编号由系统自动分配；模型暂不支持的基础词会置灰",
+            modifier = Modifier.padding(top = Dimens.fieldGap),
+        )
+    }
+}
+
+/** 候选词单行：基础词 + 占用 / 模型支持 / 命中次数提示；不可用时置灰不可点 */
+@Composable
+private fun VoiceCandidateRow(
+    item: VoiceCandidateUi,
+    selected: Boolean,
+    selectedIndex: Int,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val full = item.usedCount >= VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD && !selected
+    val enabled = item.supported && !full
+    val status = when {
+        !item.supported -> "待模型支持"
+        full -> "该词最多支持 ${VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD} 个"
+        item.usedCount > 0 -> "已用 ${item.usedCount} 个"
+        else -> ""
+    }
+    val background = if (selected) scheme.primaryContainer else Color.Transparent
+    val foreground = when {
+        !enabled -> scheme.outline
+        selected -> scheme.onPrimaryContainer
+        else -> scheme.onSurface
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.small)
+            .background(background)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = Dimens.space12, vertical = Dimens.space8),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text = item.word, style = MaterialTheme.typography.bodyMedium, color = foreground)
+        if (selected) {
+            Text(
+                text = VoiceKeywordPool.badge(selectedIndex),
+                style = MaterialTheme.typography.labelMedium,
+                color = foreground,
+                modifier = Modifier.padding(start = Dimens.space4),
+            )
+        }
+        Spacer(Modifier.weight(1f))
+        if (item.hitCount > 0) {
+            Text(
+                text = "命中 ${item.hitCount}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (enabled) scheme.onSurfaceVariant else scheme.outline,
+                modifier = Modifier.padding(end = Dimens.space8),
+            )
+        }
+        if (status.isNotEmpty()) {
+            Text(text = status, style = MaterialTheme.typography.labelSmall, color = foreground)
+        }
     }
 }
 
@@ -607,6 +791,12 @@ class InputDialogState {
 @Stable
 class ScriptManagerState {
     var scripts by mutableStateOf<List<QuickScript>>(emptyList())
+    /** 语音唤醒总开关 */
+    var voiceEnabled by mutableStateOf(false)
+    /** 当前按钮列表是否包含语音按钮（包含时总开关不可关闭） */
+    var hasVoiceButtons by mutableStateOf(false)
+    /** 录音权限是否已授权 */
+    var micGranted by mutableStateOf(false)
 }
 
 /** 脚本管理弹框正文（外框由 AppDialogPanel 提供） */
@@ -617,8 +807,56 @@ fun ScriptManagerDialogContent(
     onLoadScript: (QuickScript) -> Unit,
     onRenameScript: (QuickScript) -> Unit,
     onDeleteScript: (QuickScript) -> Unit,
+    onToggleVoice: (Boolean) -> Unit = {},
 ) {
+    val scheme = MaterialTheme.colorScheme
     Column(modifier = Modifier.fillMaxWidth()) {
+        // 语音唤醒总开关：开启后新建按钮才出现「语音命令词」
+        AppCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = Dimens.blockGap),
+            border = BorderStroke(Dimens.strokeThin, scheme.outlineVariant),
+        ) {
+            // 标题与滑动开关同一行；描述小字位于两者下方，整行宽度
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AppSectionTitle(
+                    text = "语音唤醒总开关",
+                    modifier = Modifier.weight(1f),
+                )
+                Switch(
+                    checked = state.voiceEnabled,
+                    onCheckedChange = onToggleVoice,
+                    modifier = Modifier.padding(start = Dimens.space12),
+                    // 当前脚本含语音按钮时禁止关闭（开启态置灰）
+                    enabled = !(state.voiceEnabled && state.hasVoiceButtons),
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = scheme.onPrimary,
+                        checkedTrackColor = scheme.primary,
+                        uncheckedThumbColor = scheme.outline,
+                        uncheckedTrackColor = scheme.surfaceVariant,
+                        uncheckedBorderColor = scheme.outlineVariant,
+                    ),
+                )
+            }
+            AppCaption(
+                text = when {
+                    state.voiceEnabled && state.hasVoiceButtons ->
+                        "当前脚本包含语音命令按钮，语音唤醒无法关闭"
+                    !state.micGranted ->
+                        "尚未授权录音权限，开启时会提示前往主页授权"
+                    state.voiceEnabled ->
+                        "已开启：新建按钮时可配置语音命令词"
+                    else ->
+                        "开启后新建按钮时可配置语音命令词"
+                },
+                modifier = Modifier.padding(top = Dimens.space4),
+            )
+        }
+
         // 保存当前按钮
         AppButton(
             text = "保存当前按钮",
