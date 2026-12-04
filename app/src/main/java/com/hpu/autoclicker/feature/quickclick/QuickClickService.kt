@@ -118,8 +118,12 @@ class QuickClickService : Service() {
         /** 透传注入前等一帧多，让 NOT_TOUCHABLE 生效，否则注入手势会落回本悬浮窗 */
         private const val PASS_THROUGH_SWITCH_DELAY_MS = 24L
 
-        /** 自动点击/语音触发的落点压住悬浮窗时，切换 NOT_TOUCHABLE 后等待生效的时间 */
-        private const val GESTURE_PASS_THROUGH_DELAY_MS = 40L
+        /**
+         * 自动点击/语音触发的落点压住悬浮窗时，切换 NOT_TOUCHABLE 后等待生效的时间。
+         * updateViewLayout 是异步的，WindowManager 把新标志同步给 InputDispatcher 需要时间；
+         * 40ms 在部分机型/高负载下不够，注入的 DOWN/UP 会落回悬浮窗并误触发被盖住的按钮。
+         */
+        private const val GESTURE_PASS_THROUGH_DELAY_MS = 80L
 
         /** 透传长按的注入时长：需长于系统长按阈值，下层应用才会识别成长按 */
         private const val PASS_THROUGH_LONG_PRESS_MS = 800L
@@ -384,7 +388,8 @@ class QuickClickService : Service() {
      * 由 Compose 的 pointerInteropFilter 回调进来，事件坐标同为屏幕绝对坐标。
      */
     private fun onMainTouch(event: MotionEvent): Boolean {
-        if (passThroughInjecting) return true   // 透传注入期间不响应（避免回放手势点中主按钮）
+        // 注入期间不响应：手动透传回放 + 自动点击临时穿透，避免注入手势点中主按钮
+        if (passThroughInjecting || gesturePassThroughActive) return true
         return when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downRawX = event.rawX           // 屏幕绝对坐标，防多窗口偏移
@@ -683,7 +688,7 @@ class QuickClickService : Service() {
      * 排序结果直接写回 ui.configs，因此不需要 syncConfigsFromViews()。
      */
     private fun onChildTouch(index: Int, event: MotionEvent): Boolean {
-        if (passThroughInjecting) return true
+        if (passThroughInjecting || gesturePassThroughActive) return true
         return when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 dragStartRawX = event.rawX
@@ -749,7 +754,9 @@ class QuickClickService : Service() {
      */
     private fun onChildRunTouch(index: Int, event: MotionEvent): Boolean {
         if (ui.isEditing) return true           // 编辑态走 onChildTouch（拖动排序）
-        if (passThroughInjecting) return true   // 回放期间吞掉落回本窗口的事件
+        // 回放 / 自动穿透期间吞掉落回本窗口的事件：
+        // 即使 NOT_TOUCHABLE 尚未生效，注入的手指也不会误触发面板上的按钮
+        if (passThroughInjecting || gesturePassThroughActive) return true
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -1236,40 +1243,48 @@ class QuickClickService : Service() {
     ) {
         val start = applyRandomOffset(x, y, cfg)
         val gesture = buildActionGesture(start.x, start.y, cfg)
-        val blocked = blockIfGestureOverlapsWindow(start.x, start.y, cfg)
+        // 0 = 未遮挡、不需要穿透；非 0 = 本次穿透的代号
+        val generation = blockIfGestureOverlapsWindow(start.x, start.y, cfg)
         val dispatch = {
             val submitted = svc.dispatchQuickGesture(gesture) { ok ->
-                endGesturePassThrough(blocked)
+                endGesturePassThrough(generation)
                 if (!ok) {
                     Toast.makeText(this, "手势被系统取消，请重试", Toast.LENGTH_SHORT).show()
                 }
             }
             if (!submitted) {
-                endGesturePassThrough(blocked)
+                endGesturePassThrough(generation)
                 setMainAvailable(false)
                 Toast.makeText(this, "手势提交失败，请到系统设置检查无障碍服务", Toast.LENGTH_LONG).show()
             }
         }
-        if (blocked) {
+        if (generation != 0) {
             matchHandler.postDelayed(dispatch, GESTURE_PASS_THROUGH_DELAY_MS)
         } else {
             dispatch()
         }
     }
 
-    /** 手势落点/路径是否压住悬浮窗：是则临时置为不可触摸，返回是否切换过 */
-    private fun blockIfGestureOverlapsWindow(x: Float, y: Float, cfg: QuickClickConfig): Boolean {
-        if (!rootAdded || passThroughInjecting) return false
-        if (!gestureOverlapsWindow(x, y, cfg)) return false
+    /**
+     * 手势落点/路径是否压住悬浮窗：是则临时置为不可触摸。
+     * @return 本次穿透的代号；0 表示未遮挡，无需切换
+     */
+    private fun blockIfGestureOverlapsWindow(x: Float, y: Float, cfg: QuickClickConfig): Int {
+        if (!rootAdded || passThroughInjecting) return 0
+        if (!gestureOverlapsWindow(x, y, cfg)) return 0
         gesturePassThroughGeneration++
         gesturePassThroughActive = true
         setWindowTouchable(false)
-        return true
+        return gesturePassThroughGeneration
     }
 
-    /** 手势结束后恢复悬浮窗可触摸；用户手势透传进行中则交给它恢复 */
-    private fun endGesturePassThrough(blocked: Boolean) {
-        if (!blocked || !gesturePassThroughActive) return
+    /**
+     * 手势结束后恢复悬浮窗可触摸；用户手势透传进行中则交给它恢复。
+     * 只有最新一次穿透的回调才能恢复，避免连点/语音叠加时旧回调提前把窗口设回可触摸，
+     * 导致后一次注入的 DOWN/UP 落回悬浮窗。
+     */
+    private fun endGesturePassThrough(generation: Int) {
+        if (generation == 0 || generation != gesturePassThroughGeneration) return
         gesturePassThroughActive = false
         if (!passThroughInjecting) setWindowTouchable(true)
     }
