@@ -341,7 +341,7 @@ private fun VoiceKeywordSection(
             }
         }
         AppCaption(
-            text = "同一基础词最多 ${VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD} 个语音按钮，编号由系统自动分配；关闭上方语音开关可取消",
+            text = "普通词最多 ${VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD} 个语音按钮，单字词（上/下/点）仅支持 1 个；编号由系统自动分配，关闭上方语音开关可取消",
             modifier = Modifier.padding(top = Dimens.fieldGap),
         )
     }
@@ -356,11 +356,14 @@ private fun VoiceCandidateRow(
     onClick: () -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val full = item.usedCount >= VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD && !selected
+    val single = VoiceKeywordPool.isSingleChar(item.word)
+    val maxCount = VoiceKeywordPool.maxButtons(item.word)
+    val full = item.usedCount >= maxCount && !selected
     val enabled = item.supported && !full
     val status = when {
         !item.supported -> "待模型支持"
-        full -> "该词最多支持 ${VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD} 个"
+        full && single -> "仅支持一个按钮"
+        full -> "该词最多支持 $maxCount 个"
         item.usedCount > 0 -> "已用 ${item.usedCount} 个"
         else -> ""
     }

@@ -25,6 +25,10 @@ object SherpaKeywordText {
         "暂停" to "z àn t íng",
         "上滑" to "sh àng h uá",
         "下滑" to "x ià h uá",
+        "上" to "sh àng",
+        "下" to "x ià",
+        "点" to "d iǎn",
+        "点击" to "d iǎn j ī",
     )
 
     /** 编号变体后缀 → 拼音 token */
@@ -34,17 +38,24 @@ object SherpaKeywordText {
         "三" to "s ān",
     )
 
-    /** 模型关键词（如「确认二」）→ keywords 行（如 `q uè r èn èr @确认二`） */
+    /**
+     * 模型关键词（如「确认二」）→ keywords 行（如 `q uè r èn èr @确认二`）。
+     * 单字词只生成本身，不生成编号变体；单字词与「点击」追加 `#阈值` 覆盖全局阈值。
+     */
     private val entries: Map<String, String> = LinkedHashMap<String, String>().apply {
         for ((word, tokens) in baseTokens) {
-            put(word, "$tokens @$word")
+            val threshold = VoiceKeywordPool.thresholdOverride(word)
+                ?.let { " #$it" }
+                .orEmpty()
+            put(word, "$tokens @$word$threshold")
+            if (word in VoiceKeywordPool.SINGLE_CHAR_WORDS) continue
             for ((suffix, suffixToken) in suffixTokens) {
-                put("$word$suffix", "$tokens $suffixToken @$word$suffix")
+                put("$word$suffix", "$tokens $suffixToken @$word$suffix$threshold")
             }
         }
     }
 
-    /** 全部 40 个模型关键词（10 基础词 × 4 变体） */
+    /** 全部模型关键词（10 基础词 × 4 变体 + 「点击」× 4 变体 + 3 个单字词，共 47 个） */
     val allKeywords: Set<String> get() = entries.keys
 
     /**

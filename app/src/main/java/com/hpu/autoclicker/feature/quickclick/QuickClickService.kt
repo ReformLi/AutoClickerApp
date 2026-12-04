@@ -1166,7 +1166,7 @@ class QuickClickService : Service() {
 
     /**
      * 构建候选词快照（编辑弹框打开时调用一次）。
-     * 列表固定 10 项，可用性 = 模型完整支持该词；usedCount 表示其他按钮已占用的编号数，
+     * 列表覆盖词池全部基础词，可用性 = 模型完整支持该词；usedCount 表示其他按钮已占用的编号数，
      * createCount 表示该词被成功创建为语音按钮的次数（仅用于排序）。
      */
     private fun buildVoiceCandidates(editTarget: QuickClickConfig?): List<VoiceCandidateUi> {
@@ -1178,7 +1178,7 @@ class QuickClickService : Service() {
             VoiceCandidateUi(
                 word = word,
                 usedCount = used,
-                // sherpa-onnx 开放词汇：10 词池全部可用，不再依赖模型 supports
+                // sherpa-onnx 开放词汇：词池全部可用，不再依赖模型 supports
                 supported = true,
                 createCount = counts[word] ?: 0,
             )
@@ -1193,16 +1193,18 @@ class QuickClickService : Service() {
         val usedByOthers = configs
             .filter { it !== editTarget && it.voiceKeyword == word }
             .mapNotNull { it.voiceIndex.takeIf { i -> i in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD } }
-        if (usedByOthers.size >= VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD) {
-            Toast.makeText(
-                this,
-                "「$word」最多支持 ${VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD} 个语音按钮",
-                Toast.LENGTH_SHORT,
-            ).show()
+        val maxCount = VoiceKeywordPool.maxButtons(word)
+        if (usedByOthers.size >= maxCount) {
+            val message = if (VoiceKeywordPool.isSingleChar(word)) {
+                "「$word」仅支持一个语音按钮"
+            } else {
+                "「$word」最多支持 $maxCount 个语音按钮"
+            }
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
             return
         }
         val keepIndex = form.voiceWord == word && form.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD
-        form.voiceIndex = if (keepIndex) form.voiceIndex else VoiceKeywordPool.nextIndex(usedByOthers)
+        form.voiceIndex = if (keepIndex) form.voiceIndex else VoiceKeywordPool.nextIndex(word, usedByOthers)
         form.voiceWord = word
         // 选中命令词后自动作为按钮名称展示
         form.name = word
@@ -1977,18 +1979,20 @@ class QuickClickService : Service() {
                 .mapNotNull {
                     it.voiceIndex.takeIf { i -> i in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD }
                 }
-            if (usedByOthers.size >= VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD) {
-                Toast.makeText(
-                    this,
-                    "「$voiceWord」最多支持 ${VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD} 个语音按钮",
-                    Toast.LENGTH_SHORT,
-                ).show()
+            val maxCount = VoiceKeywordPool.maxButtons(voiceWord)
+            if (usedByOthers.size >= maxCount) {
+                val message = if (VoiceKeywordPool.isSingleChar(voiceWord)) {
+                    "「$voiceWord」仅支持一个语音按钮"
+                } else {
+                    "「$voiceWord」最多支持 $maxCount 个语音按钮"
+                }
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
                 return false
             }
-            // 未变更基础词时保留原编号；否则按已用编号重新分配
+            // 未变更基础词时保留原编号；否则按已用编号重新分配（单字词固定 1）
             voiceIndex = form.voiceIndex
-                .takeIf { it in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD && it !in usedByOthers }
-                ?: VoiceKeywordPool.nextIndex(usedByOthers)
+                .takeIf { it in 1..maxCount && it !in usedByOthers }
+                ?: VoiceKeywordPool.nextIndex(voiceWord, usedByOthers)
         }
         // 超范围输入按上限保存并明确提示，避免用户误以为输入值已生效
         if (form.actionType == QuickClickConfig.ACTION_LONG_PRESS && form.longPressExceedsLimit()) {

@@ -168,7 +168,7 @@ data class QuickClickConfig(
 
         /**
          * 语音配置规范化 / 迁移。
-         * 有效条件：基础词在 10 词池内、不含逗号（旧多说法写法）、编号在 1~3；
+         * 有效条件：基础词在词池内、不含逗号（旧多说法写法）、编号在有效范围（单字词仅 1）；
          * 任一不满足即同时清空（基础词空串 + 编号 0），并记 DebugLog，不弹窗打断加载。
          */
         private fun normalizeVoice(rawKeyword: String, rawIndex: Int): Pair<String, Int> {
@@ -176,7 +176,7 @@ data class QuickClickConfig(
             if (word.isEmpty()) return "" to 0
             val legacyMulti = word.contains(',') || word.contains('，')
             val valid = !legacyMulti && VoiceKeywordPool.isWord(word) &&
-                rawIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD
+                rawIndex in 1..VoiceKeywordPool.maxButtons(word)
             if (!valid) {
                 DebugLog.d(
                     "QuickClick",
