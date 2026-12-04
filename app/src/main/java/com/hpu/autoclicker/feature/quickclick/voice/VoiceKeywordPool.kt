@@ -9,6 +9,9 @@ package com.hpu.autoclicker.feature.quickclick.voice
  * - 编号 2 注册 `X二`
  * - 编号 3 注册 `X三`
  *
+ * 另外，同一基础词中编号最小的按钮（见 [baseWordOwners]）额外拥有不带后缀的基础词，
+ * 避免出现「①② 删掉①，剩下②再说『X』永远不触发」的情况。
+ *
  * 词池顺序同时是候选列表「命中次数相同」时的兜底排序。
  */
 object VoiceKeywordPool {
@@ -44,6 +47,30 @@ object VoiceKeywordPool {
         2 -> listOf(word + suffix(2))
         3 -> listOf(word + suffix(3))
         else -> emptyList()
+    }
+
+    /**
+     * 每个基础词的「基础词拥有者」编号：同词中编号最小的按钮。
+     * 只有拥有者额外注册不带后缀的基础词，保证同词只有一个按钮时（哪怕编号是②/③），
+     * 直接说基础词也能触发；多个按钮时基础词仍只归编号最小的那个，不会撞词。
+     */
+    fun baseWordOwners(entries: Collection<Pair<String, Int>>): Map<String, Int> {
+        val owners = HashMap<String, Int>()
+        for ((word, index) in entries) {
+            if (index !in 1..MAX_VOICE_BUTTONS_PER_WORD) continue
+            val current = owners[word]
+            if (current == null || index < current) owners[word] = index
+        }
+        return owners
+    }
+
+    /**
+     * 某按钮实际注册到模型、需要响应的关键词。
+     * @param baseOwnerIndex 该基础词的拥有者编号（见 [baseWordOwners]）
+     */
+    fun registeredKeywords(word: String, index: Int, baseOwnerIndex: Int?): List<String> {
+        val keywords = modelKeywords(word, index)
+        return if (index == baseOwnerIndex) (keywords + word).distinct() else keywords
     }
 
     /** 模型判定「完整支持某基础词」需要具备的全部关键词（1~3 号变体） */

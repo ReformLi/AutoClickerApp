@@ -1015,10 +1015,24 @@ class QuickClickService : Service() {
             DebugLog.i("QuickClick", "编辑态忽略语音命中")
             return
         }
-        // 模型关键词（如「确认二」）→ 按钮：按按钮的基础词 + 编号反查激活关键词
+        // 模型关键词（如「确认二」）→ 按钮：按按钮的基础词 + 编号反查激活关键词。
+        // 基础词（如「确认」）归属同词中编号最小的按钮，编号非 1 的单按钮也能被基础词命中。
+        val owners = VoiceKeywordPool.baseWordOwners(
+            configs.mapNotNull { cfg ->
+                if (VoiceKeywordPool.isWord(cfg.voiceKeyword) &&
+                    cfg.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD
+                ) {
+                    cfg.voiceKeyword to cfg.voiceIndex
+                } else {
+                    null
+                }
+            }
+        )
         val index = configs.indexOfFirst { cfg ->
             cfg.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD &&
-                modelKeyword in VoiceKeywordPool.modelKeywords(cfg.voiceKeyword, cfg.voiceIndex)
+                modelKeyword in VoiceKeywordPool.registeredKeywords(
+                    cfg.voiceKeyword, cfg.voiceIndex, owners[cfg.voiceKeyword],
+                )
         }
         if (index < 0) {
             // 按钮已被删除但关键词仍在引擎激活集里的残留命中，丢弃并记日志
@@ -1036,18 +1050,23 @@ class QuickClickService : Service() {
 
     /**
      * 当前按钮列表注册到引擎的全部模型关键词（供语音服务收集激活词，主线程调用）。
-     * 编号 1 对应「X」「X一」，编号 2/3 对应「X二」「X三」。
+     * 编号 1 对应「X」「X一」，编号 2/3 对应「X二」「X三」；
+     * 同词编号最小的按钮额外拥有基础词「X」。
      */
-    fun currentVoiceKeywords(): List<String> =
-        configs.flatMap { cfg ->
-            if (!VoiceKeywordPool.isWord(cfg.voiceKeyword) ||
-                cfg.voiceIndex !in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD
-            ) {
-                emptyList()
-            } else {
-                VoiceKeywordPool.modelKeywords(cfg.voiceKeyword, cfg.voiceIndex)
-            }
+    fun currentVoiceKeywords(): List<String> {
+        val valid = configs.filter {
+            VoiceKeywordPool.isWord(it.voiceKeyword) &&
+                it.voiceIndex in 1..VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD
         }
+        val owners = VoiceKeywordPool.baseWordOwners(
+            valid.map { it.voiceKeyword to it.voiceIndex }
+        )
+        return valid.flatMap {
+            VoiceKeywordPool.registeredKeywords(
+                it.voiceKeyword, it.voiceIndex, owners[it.voiceKeyword],
+            )
+        }.distinct()
+    }
 
     /** 是否应保持语音监听（主页与内部统一判断）：非编辑态 + 存在有效语音按钮 */
     fun voiceShouldBeListening(): Boolean = !ui.isEditing && hasVoiceButtons()

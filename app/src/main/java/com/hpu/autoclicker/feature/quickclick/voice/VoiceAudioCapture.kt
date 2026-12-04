@@ -1,8 +1,11 @@
 package com.hpu.autoclicker.feature.quickclick.voice
 
+import android.content.Context
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import com.hpu.autoclicker.core.util.DebugLog
 
@@ -11,9 +14,12 @@ import com.hpu.autoclicker.core.util.DebugLog
  *
  * 采集线程只往环形缓冲写 PCM；推理线程按自己的节奏从写入位置
  * 往回取「最近 N 个样本」，两边解耦，互不阻塞。
- * 移植自 onnx-wakeword 官方 Android 示例（Apache 2.0），行为保持一致。
+ *
+ * 使用 VOICE_COMMUNICATION 音源 + MODE_IN_COMMUNICATION + AEC，用于外放场景抗回声。
+ * AEC 的参考信号来自系统音频栈，不依赖 App 主动打开扬声器（强制外放会破坏耳机/蓝牙路由）。
+ * 顺序不能调整：模式未切换时 AEC 会静默失效。
  */
-class VoiceAudioCapture {
+class VoiceAudioCapture(private val context: Context) {
 
     interface Listener {
         /** 麦克风异常（初始化失败 / 被其他应用占用） */
@@ -41,7 +47,14 @@ class VoiceAudioCapture {
 
     private var recorder: AudioRecord? = null
     private var noiseSuppressor: NoiseSuppressor? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
     private var captureThread: Thread? = null
+
+    private val audioManager: AudioManager? =
+        context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
+    /** 切换前的音频模式，用于停止时恢复；MODE_INVALID 表示当前没有接管 */
+    private var originalAudioMode = AudioManager.MODE_INVALID
 
     @Volatile
     private var running = false
@@ -91,6 +104,17 @@ class VoiceAudioCapture {
     }
 
     private fun releaseRecorder() {
+        echoCanceler?.let {
+            try {
+                it.enabled = false
+            } catch (_: Exception) {
+            }
+            try {
+                it.release()
+            } catch (_: Exception) {
+            }
+            echoCanceler = null
+        }
         noiseSuppressor?.let {
             try {
                 it.enabled = false
@@ -113,6 +137,34 @@ class VoiceAudioCapture {
             }
             recorder = null
         }
+        restoreAudioRouting()
+    }
+
+    /**
+     * 切换到通话采集模式：AEC 依赖该模式提供回声参考信号。
+     * 只接管音频模式，不动扬声器开关，避免强制外放破坏耳机/蓝牙路由。
+     */
+    private fun applyAudioRouting() {
+        val am = audioManager ?: return
+        try {
+            originalAudioMode = am.mode
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+        } catch (e: Exception) {
+            DebugLog.d(TAG, "切换通话音频模式失败：${e.message}")
+        }
+    }
+
+    /** 恢复接管前的音频模式；未接管过则直接返回 */
+    private fun restoreAudioRouting() {
+        val am = audioManager ?: return
+        if (originalAudioMode == AudioManager.MODE_INVALID) return
+        val mode = originalAudioMode
+        originalAudioMode = AudioManager.MODE_INVALID
+        try {
+            am.mode = mode
+        } catch (e: Exception) {
+            DebugLog.d(TAG, "恢复音频模式失败：${e.message}")
+        }
     }
 
     private fun captureLoop() {
@@ -123,27 +175,37 @@ class VoiceAudioCapture {
             )
             bufferSize = maxOf(bufferSize, HOP_SAMPLES * 16)
 
-            val rec = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufferSize,
-            )
+            // AEC 依赖通话模式提供回声参考信号，必须在创建 AudioRecord 前切换
+            applyAudioRouting()
+
+            var rec = createRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION, bufferSize)
             recorder = rec
 
             if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                listener?.onMicError("麦克风初始化失败")
-                running = false
-                return
-            }
-
-            if (NoiseSuppressor.isAvailable()) {
+                // 部分机型不支持 VOICE_COMMUNICATION：记录日志并降级为普通识别音源，保证仍能监听。
+                // 降级后没有系统级 AEC，外放场景的识别效果会明显变差。
+                // 这是排查「外放时语音不灵」的关键线索，按项目约定警告不受 DebugLog 门控，release 也输出。
+                android.util.Log.w(
+                    TAG,
+                    "VOICE_COMMUNICATION unavailable, fallback to VOICE_RECOGNITION; " +
+                        "no system AEC, speaker playback may interfere",
+                )
                 try {
-                    noiseSuppressor = NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true }
-                } catch (e: Exception) {
-                    DebugLog.d(TAG, "降噪初始化不可用：${e.message}")
+                    rec.release()
+                } catch (_: Exception) {
                 }
+                recorder = null
+                restoreAudioRouting()
+                rec = createRecorder(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufferSize)
+                recorder = rec
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    listener?.onMicError("麦克风初始化失败")
+                    running = false
+                    return
+                }
+                enableAudioEffects(rec, withAec = false)
+            } else {
+                enableAudioEffects(rec, withAec = true)
             }
 
             rec.startRecording()
@@ -197,6 +259,39 @@ class VoiceAudioCapture {
             alive = false
             releaseRecorder()
         }
+    }
+
+    private fun createRecorder(source: Int, bufferSize: Int): AudioRecord = AudioRecord(
+        source,
+        SAMPLE_RATE,
+        AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT,
+        bufferSize,
+    )
+
+    /** 按顺序启用 AEC（仅 VOICE_COMMUNICATION 路径）与 NS，并把实际生效状态写入日志 */
+    private fun enableAudioEffects(rec: AudioRecord, withAec: Boolean) {
+        if (withAec) {
+            if (AcousticEchoCanceler.isAvailable()) {
+                try {
+                    echoCanceler = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
+                } catch (e: Exception) {
+                    DebugLog.d(TAG, "回声消除初始化不可用：${e.message}")
+                }
+            } else {
+                DebugLog.d(TAG, "回声消除不可用（设备不支持）")
+            }
+        }
+        if (NoiseSuppressor.isAvailable()) {
+            try {
+                noiseSuppressor = NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true }
+            } catch (e: Exception) {
+                DebugLog.d(TAG, "降噪初始化不可用：${e.message}")
+            }
+        }
+        val aecOn = runCatching { echoCanceler?.enabled == true }.getOrDefault(false)
+        val nsOn = runCatching { noiseSuppressor?.enabled == true }.getOrDefault(false)
+        DebugLog.d(TAG, "音频效果 AEC=$aecOn NS=$nsOn")
     }
 
     private fun rmsOf(buf: ShortArray, len: Int): Float {

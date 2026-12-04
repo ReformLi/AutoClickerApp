@@ -139,7 +139,7 @@ class VoiceWakeService : Service() {
         }
         engine = eng
 
-        val cap = VoiceAudioCapture().apply {
+        val cap = VoiceAudioCapture(this).apply {
             listener = object : VoiceAudioCapture.Listener {
                 // 音频焦点冲突（其他应用占用麦克风）只记日志，不弹窗打扰
                 override fun onMicError(message: String) {
