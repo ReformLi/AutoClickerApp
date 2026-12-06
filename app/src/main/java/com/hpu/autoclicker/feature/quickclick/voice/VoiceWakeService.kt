@@ -18,6 +18,10 @@ import androidx.core.content.ContextCompat
 import com.hpu.autoclicker.MainActivity
 import com.hpu.autoclicker.core.util.DebugLog
 import com.hpu.autoclicker.feature.quickclick.QuickClickService
+import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserGtcrnModelConfig
+import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserModelConfig
+import com.k2fsa.sherpa.onnx.OnlineSpeechDenoiser
+import com.k2fsa.sherpa.onnx.OnlineSpeechDenoiserConfig
 
 /**
  * 语音唤醒前台服务（代点器可选功能，默认关闭）。
@@ -55,6 +59,11 @@ class VoiceWakeService : Service() {
         /** 无新音频时的轮询间隔 */
         private const val IDLE_POLL_MS = 20L
 
+        /** 是否启用 sherpa-onnx 流式降噪（GTCRN）：采集 → 降噪 → KWS */
+        private const val DENOISE_ENABLED = true
+        /** 降噪模型路径（assets 下）；加载失败自动降级为原始音频 */
+        private const val DENOISE_MODEL = "sherpa_kws/gtcrn_simple.onnx"
+
         /** 服务运行实例（与 AutoClickerAccessibilityService.instance 同款模式），
          *  代点器借此刷新激活关键词、同步悬浮窗角标 */
         @Volatile
@@ -67,6 +76,8 @@ class VoiceWakeService : Service() {
     private var engine: SherpaKwsEngine? = null
     private var capture: VoiceAudioCapture? = null
     private var inferThread: Thread? = null
+    /** 流式降噪；为 null 时直接把原始音频送 KWS */
+    private var denoiser: OnlineSpeechDenoiser? = null
 
     @Volatile
     private var running = false
@@ -139,6 +150,9 @@ class VoiceWakeService : Service() {
         }
         engine = eng
 
+        // 降噪是增强项：模型缺失/初始化失败时降级为原始音频，不影响语音唤醒
+        denoiser = if (DENOISE_ENABLED) loadDenoiser() else null
+
         val cap = VoiceAudioCapture(this).apply {
             listener = object : VoiceAudioCapture.Listener {
                 // 音频焦点冲突（其他应用占用麦克风）只记日志，不弹窗打扰
@@ -185,6 +199,8 @@ class VoiceWakeService : Service() {
         inferThread = null
         capture?.stop()
         capture = null
+        denoiser?.release()
+        denoiser = null
         engine?.release()
         engine = null
         // 悬浮窗「语音已开」角标熄灭
@@ -247,7 +263,10 @@ class VoiceWakeService : Service() {
                 }
 
                 val samples = FloatArray(shorts.size) { shorts[it] / 32768.0f }
-                val hit = eng.accept(samples)
+                // 采集 → 降噪 → KWS；首个分块可能因流式延迟为空，此时跳过本次推理
+                val input = denoise(samples)
+                if (input.isEmpty()) continue
+                val hit = eng.accept(input)
                 if (!hit.isNullOrBlank()) {
                     val now = System.currentTimeMillis()
                     if (passBusinessGuard(hit, now)) {
@@ -261,6 +280,39 @@ class VoiceWakeService : Service() {
             } catch (e: Exception) {
                 android.util.Log.e(TAG, "推理循环异常", e)
             }
+        }
+    }
+
+    /** 加载 GTCRN 流式降噪；失败返回 null，语音唤醒自动使用原始音频 */
+    private fun loadDenoiser(): OnlineSpeechDenoiser? {
+        return try {
+            val config = OnlineSpeechDenoiserConfig(
+                model = OfflineSpeechDenoiserModelConfig(
+                    gtcrn = OfflineSpeechDenoiserGtcrnModelConfig(model = DENOISE_MODEL),
+                ),
+            )
+            OnlineSpeechDenoiser(assets, config).also {
+                DebugLog.i(TAG, "降噪已启用：采样率=${it.sampleRate} 帧移=${it.frameShiftInSamples}")
+            }
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "降噪引擎初始化失败，使用原始音频：${e.message}")
+            null
+        }
+    }
+
+    /**
+     * 流式降噪：输入最近一段 PCM，输出可送 KWS 的样本。
+     * 降噪异常时释放引擎并永久降级为原始音频，避免每帧重复报错。
+     */
+    private fun denoise(samples: FloatArray): FloatArray {
+        val d = denoiser ?: return samples
+        return try {
+            d.run(samples, VoiceAudioCapture.SAMPLE_RATE).samples
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "降噪处理失败，改用原始音频：${e.message}")
+            runCatching { d.release() }
+            denoiser = null
+            samples
         }
     }
 
