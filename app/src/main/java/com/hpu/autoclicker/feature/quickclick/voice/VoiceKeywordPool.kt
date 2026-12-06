@@ -29,11 +29,11 @@ object VoiceKeywordPool {
     /** 单字词：只允许 1 个按钮使用，不参与编号分配，不生成编号变体 */
     val SINGLE_CHAR_WORDS: Set<String> = setOf("上", "下", "点")
 
-    /** 单字词的关键词阈值（越高越不易被日常用语误触发） */
-    const val SINGLE_CHAR_THRESHOLD = 0.65f
+    /** 单字词的关键词阈值（高于全局 0.25，避免日常用语误触发，同时保证清晰说出时可触发） */
+    const val SINGLE_CHAR_THRESHOLD = 0.45f
 
-    /** 「点击」的关键词阈值（比其他普通词更严格） */
-    const val CLICK_WORD_THRESHOLD = 0.5f
+    /** 「点击」的关键词阈值（高于全局 0.25，但低于单字词的误触发风险） */
+    const val CLICK_WORD_THRESHOLD = 0.35f
 
     /** 「点击」是唯一带特殊阈值的普通词 */
     private const val CLICK_WORD = "点击"

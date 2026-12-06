@@ -135,7 +135,8 @@ class SherpaKwsEngine(private val context: Context) {
             val keyword = s.getResult(st).keyword
             if (keyword.isNotBlank()) {
                 hit = keyword
-                // 官方示例：命中后立刻 reset，继续监听下一句
+                // 官方示例：命中后立刻 reset，继续监听下一句。
+                // keywords.txt 已包含全部命令词（含阈值），reset 后词集不会缺失
                 s.reset(st)
             }
         }
