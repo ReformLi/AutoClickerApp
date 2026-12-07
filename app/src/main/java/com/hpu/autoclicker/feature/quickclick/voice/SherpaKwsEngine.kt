@@ -135,12 +135,50 @@ class SherpaKwsEngine(private val context: Context) {
             val keyword = s.getResult(st).keyword
             if (keyword.isNotBlank()) {
                 hit = keyword
-                // 官方示例：命中后立刻 reset，继续监听下一句。
-                // keywords.txt 已包含全部命令词（含阈值），reset 后词集不会缺失
-                s.reset(st)
+                resetAfterHit(s, st)
+                break
             }
         }
         return hit
+    }
+
+    /**
+     * 校准专用入口：只用单个关键词重建流，并指定触发阈值。
+     *
+     * sherpa 不暴露逐词匹配分数，校准只能「换阈值 → 统计命中率」反推，
+     * 每一轮/每一次尝试都从这里拿到一条干净的流。
+     */
+    @Synchronized
+    fun startCalibration(keyword: String, threshold: Float): Boolean {
+        val s = spotter ?: return false
+        val line = SherpaKeywordText.buildCalibrationLine(keyword, threshold) ?: return false
+        stream?.let { runCatching { it.release() } }
+        stream = null
+        return try {
+            stream = s.createStream(line)
+            currentKeywordsText = line
+            true
+        } catch (e: Throwable) {
+            android.util.Log.e(TAG, "创建校准关键词流失败", e)
+            currentKeywordsText = ""
+            false
+        }
+    }
+
+    /**
+     * 命中后重置流。静态 keywords.txt 已清空，引擎认识的词全部来自运行时关键词串，
+     * 若只 reset，部分运行时会丢掉运行时词集（曾出现「每个词只能触发一次」），
+     * 因此优先按当前关键词文本重建；重建失败才退回官方 reset。
+     */
+    private fun resetAfterHit(s: KeywordSpotter, st: OnlineStream) {
+        val text = currentKeywordsText
+        val fresh = if (text.isEmpty()) null else runCatching { s.createStream(text) }.getOrNull()
+        if (fresh != null) {
+            runCatching { st.release() }
+            stream = fresh
+        } else {
+            s.reset(st)
+        }
     }
 
     @Synchronized

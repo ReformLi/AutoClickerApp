@@ -1,5 +1,6 @@
 package com.hpu.autoclicker.feature.quickclick
 
+import android.content.Context
 import android.text.InputFilter
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -21,6 +22,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,7 +48,10 @@ import com.hpu.autoclicker.core.components.AppSectionTitle
 import com.hpu.autoclicker.core.components.AppSegmentedControl
 import com.hpu.autoclicker.core.components.AppTextField
 import com.hpu.autoclicker.core.theme.Dimens
+import com.hpu.autoclicker.feature.quickclick.voice.VoiceCalibrationSession
+import com.hpu.autoclicker.feature.quickclick.voice.VoiceCalibrationStore
 import com.hpu.autoclicker.feature.quickclick.voice.VoiceKeywordPool
+import java.util.Locale
 
 /**
  * 代点器（快捷点击）的两个服务内弹框（原 dialog_quick_click_config.xml / dialog_script_manager.xml）。
@@ -344,8 +349,239 @@ private fun VoiceKeywordSection(
             text = "普通词最多 ${VoiceKeywordPool.MAX_VOICE_BUTTONS_PER_WORD} 个语音按钮，单字词（上/下/点）仅支持 1 个；编号由系统自动分配，关闭上方语音开关可取消",
             modifier = Modifier.padding(top = Dimens.fieldGap),
         )
+        // 选中命令词后展示其当前生效的触发阈值；校准入口统一在「脚本管理 → 录音校准」
+        if (selected.isNotEmpty()) {
+            AppCaption(
+                text = thresholdSummary(LocalContext.current, selected),
+                modifier = Modifier.padding(top = Dimens.fieldGap),
+            )
+        }
     }
 }
+
+/** 当前生效阈值：校准值 > 词池内置 > 全局默认（0.25） */
+private fun thresholdSummary(context: Context, word: String): String {
+    val calibrated = VoiceCalibrationStore.get(context, word)
+    val pool = VoiceKeywordPool.thresholdOverride(word)
+    return when {
+        calibrated != null -> "触发阈值 ${thresholdText(calibrated)}（已校准）"
+        pool != null -> "触发阈值 ${thresholdText(pool)}（词池默认）"
+        else -> "触发阈值 0.25（全局默认）"
+    }
+}
+
+/**
+ * 录音校准弹框正文：按「选择语音命令词」的候选顺序列出全部命令词，
+ * 每个词显示当前阈值，可单独校准 / 恢复默认。
+ *
+ * sherpa KWS 不暴露逐词匹配分数，只能用命中率搜索反推阈值，
+ * 结果写入 [VoiceCalibrationStore]，关键词生成时优先使用。
+ */
+@Composable
+fun VoiceCalibrationDialogContent(words: List<String>) {
+    val context = LocalContext.current
+    val scheme = MaterialTheme.colorScheme
+
+    var version by remember { mutableStateOf(0) }
+    var activeWord by remember { mutableStateOf<String?>(null) }
+    var running by remember { mutableStateOf(false) }
+    var round by remember { mutableStateOf(0) }
+    var threshold by remember { mutableStateOf(0f) }
+    var tryIndex by remember { mutableStateOf(0) }
+    var hits by remember { mutableStateOf(0) }
+    var lastHit by remember { mutableStateOf<Boolean?>(null) }
+    var result by remember { mutableStateOf<Float?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var session by remember { mutableStateOf<VoiceCalibrationSession?>(null) }
+
+    val thresholds = remember(version) { VoiceCalibrationStore.thresholds(context) }
+
+    fun stop() {
+        session?.cancel()
+        session = null
+        running = false
+        activeWord = null
+    }
+
+    fun start(word: String) {
+        stop()
+        activeWord = word
+        error = null
+        result = null
+        lastHit = null
+        hits = 0
+        tryIndex = 0
+        round = 0
+        running = true
+        @Suppress("PARAMETER_NAME_CHANGED_ON_OVERRIDE")
+        val s = VoiceCalibrationSession(context, word, object : VoiceCalibrationSession.Listener {
+            override fun onRoundStart(roundIdx: Int, candidate: Float) {
+                round = roundIdx
+                threshold = candidate
+                hits = 0
+                lastHit = null
+            }
+
+            override fun onTry(roundIdx: Int, index: Int, total: Int) {
+                tryIndex = index
+            }
+
+            override fun onTryResult(roundIdx: Int, hit: Boolean, hitCount: Int) {
+                lastHit = hit
+                hits = hitCount
+            }
+
+            override fun onFinished(candidate: Float) {
+                running = false
+                result = candidate
+            }
+
+            override fun onFailed(message: String) {
+                running = false
+                error = message
+            }
+        })
+        session = s
+        s.start()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { session?.cancel() }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        AppCaption("用你自己的发音确定阈值：每个词说 5 次，命中 ≥ 80% 通过，最多 3 轮")
+        HorizontalDivider(
+            modifier = Modifier.padding(top = Dimens.space8),
+            thickness = Dimens.divider,
+            color = scheme.outlineVariant,
+        )
+
+        words.forEach { word ->
+            val stored = thresholds[word]
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = Dimens.space4),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = word,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = stored?.let { "阈值 ${thresholdText(it)}" } ?: "默认",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (stored != null) scheme.primary else scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(end = Dimens.space4),
+                )
+                CalibrationActionText(
+                    label = "校准",
+                    enabled = !running,
+                    onClick = { start(word) },
+                )
+                if (stored != null) {
+                    CalibrationActionText(
+                        label = "恢复默认",
+                        enabled = !running,
+                        onClick = {
+                            VoiceCalibrationStore.remove(context, word)
+                            version++
+                        },
+                    )
+                }
+            }
+
+            // 当前词的校准进度 / 结果面板
+            if (activeWord == word) {
+                val current = result
+                val failure = error
+                when {
+                    running -> {
+                        AppCaption(
+                            text = "第 $round/${VoiceCalibrationSession.MAX_ROUNDS} 轮 · 候选阈值 ${thresholdText(threshold)}",
+                            modifier = Modifier.padding(top = Dimens.space4),
+                        )
+                        AppCaption(
+                            text = "请说「$word」（$tryIndex/${VoiceCalibrationSession.TRIES}）" +
+                                when (lastHit) {
+                                    true -> " · 命中"
+                                    false -> " · 未命中"
+                                    null -> ""
+                                },
+                        )
+                        AppCaption(text = "本轮命中 $hits/${VoiceCalibrationSession.TRIES}")
+                        CalibrationActionText(
+                            label = "取消校准",
+                            enabled = true,
+                            onClick = { stop() },
+                        )
+                    }
+
+                    current != null -> {
+                        AppCaption(
+                            text = "建议阈值 ${thresholdText(current)}（命中率 ≥ 80%）",
+                            modifier = Modifier.padding(top = Dimens.space4),
+                        )
+                        Row(
+                            modifier = Modifier.padding(top = Dimens.space4),
+                            horizontalArrangement = Arrangement.spacedBy(Dimens.space8),
+                        ) {
+                            AppButton(
+                                text = "采用",
+                                onClick = {
+                                    VoiceCalibrationStore.set(context, word, current)
+                                    version++
+                                    result = null
+                                    activeWord = null
+                                },
+                            )
+                            AppButton(
+                                text = "重测",
+                                onClick = { start(word) },
+                                variant = AppButtonVariant.Outlined,
+                            )
+                        }
+                    }
+
+                    failure != null -> {
+                        AppCaption(
+                            text = failure,
+                            modifier = Modifier.padding(top = Dimens.space4),
+                            color = scheme.error,
+                        )
+                        AppButton(
+                            text = "重试",
+                            onClick = { start(word) },
+                            variant = AppButtonVariant.Outlined,
+                            modifier = Modifier.padding(top = Dimens.space4),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 小号文字操作（列表行内使用，避免按钮过宽挤出屏幕） */
+@Composable
+private fun CalibrationActionText(label: String, enabled: Boolean, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelMedium,
+        color = if (enabled) scheme.primary else scheme.outline,
+        modifier = Modifier
+            .clip(MaterialTheme.shapes.small)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = Dimens.space8, vertical = Dimens.space4),
+    )
+}
+
+private fun thresholdText(value: Float): String =
+    String.format(Locale.US, "%.2f", value)
 
 /** 候选词单行：基础词 + 占用 / 模型支持提示；不可用时置灰不可点 */
 @Composable
@@ -832,6 +1068,7 @@ fun ScriptManagerDialogContent(
     onRenameScript: (QuickScript) -> Unit,
     onDeleteScript: (QuickScript) -> Unit,
     onToggleVoice: (Boolean) -> Unit = {},
+    onOpenCalibration: () -> Unit = {},
 ) {
     val scheme = MaterialTheme.colorScheme
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -879,6 +1116,17 @@ fun ScriptManagerDialogContent(
                 },
                 modifier = Modifier.padding(top = Dimens.space4),
             )
+            // 语音唤醒开启时才提供校准入口（校准结果作用于所有同词按钮）
+            if (state.voiceEnabled) {
+                AppButton(
+                    text = "录音校准",
+                    onClick = onOpenCalibration,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = Dimens.space8),
+                    variant = AppButtonVariant.Outlined,
+                )
+            }
         }
 
         // 保存当前按钮

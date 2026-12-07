@@ -2225,6 +2225,7 @@ class QuickClickService : Service() {
                             }
                             refresh()
                         },
+                        onOpenCalibration = { showVoiceCalibrationDialog() },
                     )
                 }
             }
@@ -2232,6 +2233,49 @@ class QuickClickService : Service() {
         } catch (e: Exception) {
             android.util.Log.e("QuickClick", "打开脚本管理失败", e)
         }
+    }
+
+    /**
+     * 「脚本管理 → 录音校准」：按选择语音命令词时的候选顺序列出全部命令词，
+     * 逐词用命中率搜索反推触发阈值（结果由 VoiceCalibrationStore 持久化）。
+     */
+    private fun showVoiceCalibrationDialog() {
+        try {
+            val host = ServiceComposeHost()
+            var dialogRef: AlertDialog? = null
+            dialogRef = ServiceDialogs.show(
+                service = this,
+                host = host,
+                widthRatio = 0.9f,
+                onDismiss = { host.destroy() },
+            ) {
+                AppDialogPanel(
+                    title = "录音校准",
+                    subtitle = "校准结果只影响对应命令词的触发阈值",
+                    actions = {
+                        AppButton(
+                            text = "关闭",
+                            onClick = { dialogRef?.dismiss() },
+                            modifier = Modifier.fillMaxWidth(),
+                            variant = AppButtonVariant.Outlined,
+                        )
+                    },
+                ) {
+                    VoiceCalibrationDialogContent(words = calibrationWordOrder())
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("QuickClick", "打开录音校准失败", e)
+        }
+    }
+
+    /** 与「选择语音命令词」候选列表完全一致：创建次数降序，次数相同按词池顺序 */
+    private fun calibrationWordOrder(): List<String> {
+        val counts = QuickClickStore.loadVoiceCreateCounts(this)
+        return VoiceKeywordPool.words.sortedWith(
+            compareByDescending<String> { counts[it] ?: 0 }
+                .thenBy { VoiceKeywordPool.words.indexOf(it) }
+        )
     }
 
     /** 「保存当前按钮」：把内存中的按钮列表存成命名脚本（同名则先确认覆盖） */

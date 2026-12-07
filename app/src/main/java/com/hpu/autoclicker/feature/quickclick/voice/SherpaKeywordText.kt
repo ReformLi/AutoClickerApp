@@ -1,5 +1,7 @@
 package com.hpu.autoclicker.feature.quickclick.voice
 
+import java.util.Locale
+
 /**
  * sherpa-onnx 中文 KWS 关键词文本（拼音 token → 展示词）。
  *
@@ -7,9 +9,8 @@ package com.hpu.autoclicker.feature.quickclick.voice
  * 因此每个关键词必须写成 tokens.txt 里的拼音 token 序列，再加 `@展示词`，例如：
  * `q uè r èn @确认`。这不是自定义训练，而是开放词汇唤醒词的固定输入格式。
  *
- * 映射与 [VoiceKeywordPool] 的「基础词 + 编号变体」严格对应：
- * - 基础词：确认 / 返回 / 跳过 / 下一步 / 上一步 / 关闭 / 继续 / 暂停 / 上滑 / 下滑
- * - 变体后缀：一 → `y ī`、二 → `èr`、三 → `s ān`
+ * 阈值优先级：校准值（[calibratedThresholds]）> 词池内置阈值（[VoiceKeywordPool.thresholdOverride]）> 全局默认。
+ * 生成结果形如 `q uè r èn @确认 #0.18`。
  */
 object SherpaKeywordText {
 
@@ -39,29 +40,60 @@ object SherpaKeywordText {
     )
 
     /**
-     * 模型关键词（如「确认二」）→ keywords 行（如 `q uè r èn èr @确认二`）。
-     * 单字词只生成本身，不生成编号变体；单字词与「点击」追加 `#阈值` 覆盖全局阈值。
+     * 模型关键词（如「确认二」）→ `tokens @展示词`（不含阈值）。
+     * 阈值在生成时按「校准 > 词池 > 全局」动态追加，避免写死。
      */
-    private val entries: Map<String, String> = LinkedHashMap<String, String>().apply {
+    private val rawLines: Map<String, String> = LinkedHashMap<String, String>().apply {
         for ((word, tokens) in baseTokens) {
-            val threshold = VoiceKeywordPool.thresholdOverride(word)
-                ?.let { " #$it" }
-                .orEmpty()
-            put(word, "$tokens @$word$threshold")
+            put(word, "$tokens @$word")
             if (word in VoiceKeywordPool.SINGLE_CHAR_WORDS) continue
             for ((suffix, suffixToken) in suffixTokens) {
-                put("$word$suffix", "$tokens $suffixToken @$word$suffix$threshold")
+                put("$word$suffix", "$tokens $suffixToken @$word$suffix")
             }
         }
     }
 
+    /**
+     * 录音校准得到的逐词阈值（基础词 → 阈值）。
+     *
+     * sherpa 的 JNI 不暴露逐词匹配分数，只能用命中率搜索反推，结果由
+     * [VoiceCalibrationStore] 持久化；语音服务在建立关键词流之前同步到此处。
+     */
+    @Volatile
+    var calibratedThresholds: Map<String, Float> = emptyMap()
+
     /** 全部模型关键词（10 基础词 × 4 变体 + 「点击」× 4 变体 + 3 个单字词，共 47 个） */
-    val allKeywords: Set<String> get() = entries.keys
+    val allKeywords: Set<String> get() = rawLines.keys
+
+    /** 关键词 → 基础词（去掉编号后缀）；未知返回 null */
+    private fun baseWordOf(keyword: String): String? {
+        if (baseTokens.containsKey(keyword)) return keyword
+        val last = keyword.lastOrNull()?.toString() ?: return null
+        if (!suffixTokens.containsKey(last)) return null
+        val base = keyword.dropLast(1)
+        return if (baseTokens.containsKey(base)) base else null
+    }
+
+    private fun formatThreshold(value: Float): String = String.format(Locale.US, "%.2f", value)
+
+    private fun lineFor(keyword: String): String? {
+        val raw = rawLines[keyword] ?: return null
+        val base = baseWordOf(keyword) ?: return raw
+        val threshold = calibratedThresholds[base] ?: VoiceKeywordPool.thresholdOverride(base)
+        return if (threshold != null) "$raw #${formatThreshold(threshold)}" else raw
+    }
 
     /**
      * 把激活关键词列表拼成 sherpa-onnx 的 keywords 字符串。
      * sherpa 要求多条关键词用 `/` 分隔（等价于 keywords.txt 的多行）。
      */
     fun buildKeywordsText(keywords: Collection<String>): String =
-        keywords.mapNotNull { entries[it] }.distinct().joinToString("/")
+        keywords.mapNotNull { lineFor(it) }.distinct().joinToString("/")
+
+    /**
+     * 校准专用：单个模型关键词 + 指定阈值的 keywords 行。
+     * 只用于「换阈值统计命中率」，不影响正常关键词生成。
+     */
+    fun buildCalibrationLine(keyword: String, threshold: Float): String? =
+        rawLines[keyword]?.let { "$it #${formatThreshold(threshold)}" }
 }

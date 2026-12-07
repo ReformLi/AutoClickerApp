@@ -172,6 +172,7 @@ class VoiceWakeService : Service() {
             stopSelf()
             return
         }
+        syncCalibratedThresholds()
         if (!eng.updateKeywords(activeKeywords)) {
             Toast.makeText(this, "语音关键词初始化失败", Toast.LENGTH_LONG).show()
             stopSelf()
@@ -224,7 +225,13 @@ class VoiceWakeService : Service() {
             stopSelf()
             return
         }
+        syncCalibratedThresholds()
         engine?.updateKeywords(activeKeywords)
+    }
+
+    /** 校准阈值优先于词池内置阈值，建立关键词流前同步一次 */
+    private fun syncCalibratedThresholds() {
+        SherpaKeywordText.calibratedThresholds = VoiceCalibrationStore.thresholds(this)
     }
 
     private fun collectActiveKeywords() {
