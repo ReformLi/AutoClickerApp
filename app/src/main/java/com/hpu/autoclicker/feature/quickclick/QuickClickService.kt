@@ -115,6 +115,9 @@ class QuickClickService : Service() {
         /** 点击 / 双击的手势按压时长：固定 50ms，不用 0（0 容易被系统判为无效手势） */
         private const val ACTION_TAP_DURATION_MS = 50L
 
+        /** 点击执行反馈的保持时长：子按钮执行动作后短暂高亮再恢复 */
+        private const val CLICK_FLASH_MS = 220L
+
         /** 透传注入前等一帧多，让 NOT_TOUCHABLE 生效，否则注入手势会落回本悬浮窗 */
         private const val PASS_THROUGH_SWITCH_DELAY_MS = 24L
 
@@ -146,7 +149,6 @@ class QuickClickService : Service() {
 
     /** 悬浮窗 UI 状态（展开/编辑态、子按钮列表、按下/拖动反馈），替代原来的 View 手工刷新 */
     private val ui = QuickFloatingUiState()
-
     /** 子按钮配置列表（原内存态 configs，现由 Compose 状态持有，增删改自动刷新 UI） */
     private val configs: MutableList<QuickClickConfig> get() = ui.configs
 
@@ -164,6 +166,9 @@ class QuickClickService : Service() {
     // ===== 子按钮拖动排序变量（编辑态） =====
     private val dragHandler = Handler(Looper.getMainLooper())
     private var dragStartRunnable: Runnable? = null
+
+    /** 点击执行反馈复位：子按钮高亮 CLICK_FLASH_MS 后恢复品牌色 */
+    private val flashResetRunnable = Runnable { ui.flashChildIndex = -1 }
     private var dragStartRawX = 0f
     private var dragStartRawY = 0f
     private var dragMoved = false        // 长按前超 touchSlop 取消长按计时
@@ -1000,11 +1005,21 @@ class QuickClickService : Service() {
         if (now - last < debounce) return
         lastClickAt[index] = now
 
+        // 点击执行反馈：动作真正发起时闪一下，让用户看到「确实点到了」
+        triggerChildFlash(index)
+
         when (cfg.type) {
             QuickClickConfig.TYPE_TEXT -> executeTextClick(cfg)
             QuickClickConfig.TYPE_IMAGE -> executeImageClick(cfg)
             QuickClickConfig.TYPE_COORD -> executeCoordinateClick(cfg)
         }
+    }
+
+    /** 触发子按钮的点击执行反馈（短暂高亮后复位），手动点击与语音命中共用 */
+    private fun triggerChildFlash(index: Int) {
+        ui.flashChildIndex = index
+        dragHandler.removeCallbacks(flashResetRunnable)
+        dragHandler.postDelayed(flashResetRunnable, CLICK_FLASH_MS)
     }
 
     // ==================== 语音唤醒命中入口 ====================

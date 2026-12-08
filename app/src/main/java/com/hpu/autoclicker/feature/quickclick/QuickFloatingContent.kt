@@ -1,6 +1,7 @@
 package com.hpu.autoclicker.feature.quickclick
 
 import android.view.MotionEvent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -69,6 +70,9 @@ class QuickFloatingUiState {
 
     /** 正在按下的子按钮索引（-1 表示无） */
     var pressedChildIndex by mutableStateOf(-1)
+
+    /** 点击执行反馈：刚被执行动作的子按钮下标（-1 无），短暂高亮后由 Service 复位 */
+    var flashChildIndex by mutableStateOf(-1)
 
     /** 正在长按拖动排序的子按钮（引用比较；null 表示无） */
     var draggingConfig by mutableStateOf<QuickClickConfig?>(null)
@@ -263,6 +267,7 @@ private fun ExpandedItems(
             cfg = cfg,
             editing = state.isEditing,
             pressed = state.pressedChildIndex == index,
+            flash = state.flashChildIndex == index,
             dragging = state.draggingConfig === cfg,
             dragOffsetX = if (state.draggingConfig === cfg) state.dragOffsetX else 0f,
             dragOffsetY = if (state.draggingConfig === cfg) state.dragOffsetY else 0f,
@@ -328,6 +333,7 @@ private fun ChildRow(
     cfg: QuickClickConfig,
     editing: Boolean,
     pressed: Boolean,
+    flash: Boolean,
     dragging: Boolean,
     dragOffsetX: Float,
     dragOffsetY: Float,
@@ -338,6 +344,12 @@ private fun ChildRow(
     horizontal: Boolean,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val sem = AppTheme.colors
+    // 点击执行反馈：正常为品牌色，执行动作后短暂闪为 success 再平滑恢复
+    val flashColor by animateColorAsState(
+        targetValue = if (flash) sem.success else scheme.primary,
+        label = "childClickFlash",
+    )
     FloatingSquareButton(
         modifier = Modifier
             .padding(start = if (horizontal) 4.dp else 0.dp, top = if (horizontal) 0.dp else 4.dp)
@@ -346,6 +358,7 @@ private fun ChildRow(
                 if (editing) onTouch(event) else onRunTouch(event)
             },
         pressed = pressed || dragging,
+        background = flashColor,
         // 拖动中的按钮浮起，投影更明显
         shadowElevation = if (dragging) 10.dp else 4.dp,
     ) {

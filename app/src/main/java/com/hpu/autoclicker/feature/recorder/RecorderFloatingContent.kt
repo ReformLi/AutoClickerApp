@@ -1,6 +1,7 @@
 package com.hpu.autoclicker.feature.recorder
 
 import android.view.MotionEvent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +34,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hpu.autoclicker.R
+import com.hpu.autoclicker.core.theme.AppTheme
 import com.hpu.autoclicker.core.theme.Dimens
 import com.hpu.autoclicker.core.ui.FloatingSquareButton
 import com.hpu.autoclicker.core.ui.rememberRawTapDetector
@@ -148,9 +150,16 @@ private fun MainButton(
     onMainTouch: (MotionEvent) -> Boolean,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val sem = AppTheme.colors
+    // 回放态主按钮持续显示「运行色」，停止 / 返回编辑后自动恢复品牌色
+    val runningColor by animateColorAsState(
+        targetValue = if (state.playing) sem.success else scheme.primary,
+        label = "mainRunningColor",
+    )
     FloatingSquareButton(
         modifier = Modifier.pointerInteropFilter { onMainTouch(it) },
         pressed = state.mainPressed,
+        background = runningColor,
     ) {
         Image(
             // 与连点器 / 代点器主按钮同款「总按钮」图标；录制操作仍用 ic_record，两者不再混淆

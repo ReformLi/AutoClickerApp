@@ -2,6 +2,7 @@ package com.hpu.autoclicker.feature.clicker
 
 import android.graphics.Rect
 import android.view.MotionEvent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
@@ -24,6 +25,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.hpu.autoclicker.R
+import com.hpu.autoclicker.core.theme.AppTheme
 import com.hpu.autoclicker.core.ui.FloatingSquareButton
 import com.hpu.autoclicker.core.ui.rememberRawTapDetector
 
@@ -158,11 +160,18 @@ private fun MainButton(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val sem = AppTheme.colors
+    // 运行态主按钮持续显示「运行色」（停止图标 + success 绿），停止后自动恢复品牌色
+    val runningColor by animateColorAsState(
+        targetValue = if (state.isRunning) sem.success else scheme.primary,
+        label = "mainRunningColor",
+    )
     FloatingSquareButton(
         modifier = modifier
             .onGloballyPositioned { onMainBounds(it.boundsInWindow().toRect()) }
             .pointerInteropFilter { onMainTouch(it) },
         pressed = state.mainPressed,
+        background = runningColor,
     ) {
         Image(
             painter = painterResource(R.drawable.ic_main),
