@@ -26,7 +26,7 @@ import com.k2fsa.sherpa.onnx.OnlineSpeechDenoiserConfig
 /**
  * 语音唤醒前台服务（代点器可选功能，默认关闭）。
  *
- * 引擎层：sherpa-onnx 开放词汇 KWS（[SherpaKwsEngine]），10 基础词 × 4 变体共 40 个关键词
+ * 引擎层：sherpa-onnx 开放词汇 KWS（[SherpaKwsEngine]），14 基础词共 47 个关键词
  * 无需训练直接可用；关键词命中/阈值判定在引擎内部完成，服务层只做业务级冷却与爆发封锁。
  *
  * 生命周期：由用户在主页打开「语音唤醒」开关时启动（Android 14+ 要求

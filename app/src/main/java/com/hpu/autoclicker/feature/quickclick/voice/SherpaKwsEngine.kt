@@ -14,7 +14,7 @@ import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
  *
  * 替换原 onnx-wakeword 封装：模型与推理运行时全部由 sherpa-onnx 提供
  * （`com.k2fsa.sherpa.onnx` + `libsherpa-onnx-jni.so` + 自带 ONNX Runtime），
- * 10 基础词 × 4 变体的 40 个关键词**无需训练**即可直接使用。
+ * 14 基础词（10 个多音节词 + 「点击」 + 3 个单字词）共 47 个关键词**无需训练**即可直接使用。
  *
  * 关键词热更新：sherpa 的关键词在「创建流」时确定，因此 [updateKeywords] 会用
  * 新的关键词字符串重建 [OnlineStream]，引擎本体（模型会话）不重建，与业务层的
